@@ -1,13 +1,12 @@
 // Orca right-sidebar Review Board panel (Chinese, high information scent).
-// Primary view shows ONLY「待我审查」and「进行中」.
-// 「已完成」is hidden by default and only shown when enabled in plugin settings.
+// Primary view shows「待我审查」and「进行中」, followed by a compact「最近完成」list
+// where each row can be reopened, permanently closed (archived), or opened.
 import {
   atom,
   Badge,
   Box,
   Button,
   Callout,
-  Collapsible,
   EmptyState,
   Heading,
   IconButton,
@@ -43,6 +42,7 @@ const expandedId = atom<string | null>(null)
 const expandedUpdatedAt = atom<number>(0)
 const expandedText = atom<string>('')
 const loadingDetail = atom<boolean>(false)
+const archivedExpanded = atom<boolean>(false)
 
 let detailSeq = 0
 
@@ -64,6 +64,14 @@ function agentLabel(agent: string): string {
     cursor: 'Cursor'
   }
   return map[agent.toLowerCase()] || agent
+}
+
+/**
+ * Card subtitle: `工作区 / Agent`, or just `Agent` when the title already IS the workspace name
+ * (Bot sessions without a resolvable real chat title fall back to the Bot name as both).
+ */
+function cardSubtitle(card: ReviewCard): string {
+  return card.title === card.workspace ? agentLabel(card.agent) : `${card.workspace} / ${agentLabel(card.agent)}`
 }
 
 function syncScopeSetting(snap: BoardSnapshot): void {
@@ -147,6 +155,41 @@ async function handleReopen(id: string): Promise<void> {
     }
   } catch (err) {
     set(notice, { tone: 'danger', text: `移回待审失败：${(err as Error).message}` })
+  } finally {
+    setBusy(id, false)
+  }
+}
+
+async function handleArchive(id: string): Promise<void> {
+  setBusy(id, true)
+  try {
+    const res = await plugin.request('card.archive', { id })
+    if (res.snapshot) applySnapshot(res.snapshot)
+    // Silent on success (same as「确认完成」) to avoid banner noise.
+    if (res.ok) {
+      set(notice, null)
+    } else {
+      set(notice, { tone: 'danger', text: res.message || '彻底关闭失败' })
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `彻底关闭失败：${(err as Error).message}` })
+  } finally {
+    setBusy(id, false)
+  }
+}
+
+async function handleUnarchive(id: string): Promise<void> {
+  setBusy(id, true)
+  try {
+    const res = await plugin.request('card.unarchive', { id })
+    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.ok) {
+      set(notice, null)
+    } else {
+      set(notice, { tone: 'danger', text: res.message || '恢复失败' })
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `恢复失败：${(err as Error).message}` })
   } finally {
     setBusy(id, false)
   }
@@ -253,18 +296,24 @@ function ReviewCardView({
       background="card"
     >
       <Row justify="between" align="center" gap="xs">
-        <Text weight="semibold" truncate>
-          {card.title}
-        </Text>
-        <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
-        </Badge>
+        <Box grow shrink minWidth={0}>
+          <Text weight="semibold" truncate>
+            {card.title}
+          </Text>
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
+          <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
+            {card.needsDecision ? '需你拍板' : '待审查'}
+          </Badge>
+        </Box>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
-        <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
-        </Text>
+        <Box grow shrink minWidth={0}>
+          <Text size="xs" muted>
+            {cardSubtitle(card)}
+          </Text>
+        </Box>
         {displayTime > 0 ? (
           <Text size="xs" muted>
             <RelativeTime at={displayTime} muted />
@@ -363,6 +412,9 @@ function ReviewCardView({
 
 function WorkingCardView({ card }: { card: ReviewCard }) {
   const isBusy = Boolean(read(busyIds)[card.id])
+  // `stateStartedAt` is stable for the whole turn; `updatedAt` is just a heartbeat that every few
+  // seconds jumps to "now", which made the label flash like a resetting countdown.
+  const startedAt = card.stateStartedAt ?? card.updatedAt
   const reviewerTag = card.delegatedReviewerName
     ? card.delegatedReviewerName.length <= 8
       ? `交 ${card.delegatedReviewerName} 审`
@@ -379,22 +431,92 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
   return (
     <Box direction="column" gap="xs" padding="sm" border radius="md" background="muted">
       <Row justify="between" align="center" gap="xs">
-        <Text weight="medium" truncate>
-          {card.title}
-        </Text>
-        <Badge tone="accent">{statusLabel}</Badge>
+        <Box grow shrink minWidth={0}>
+          <Text weight="medium" truncate>
+            {card.title}
+          </Text>
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
+          <Badge tone="accent">{statusLabel}</Badge>
+        </Box>
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
-        <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
-          {card.updatedAt > 0 ? ' / ' : ''}
-          {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
-        </Text>
+        <Box grow shrink minWidth={0}>
+          <Text size="xs" muted>
+            {cardSubtitle(card)}
+            {startedAt > 0 ? ' / ' : ''}
+            {startedAt > 0 ? '已运行 ' : ''}
+            {startedAt > 0 ? <RelativeTime at={startedAt} format="duration" muted /> : null}
+          </Text>
+        </Box>
         <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
           去查看
         </Button>
       </Row>
     </Box>
+  )
+}
+
+function RecentCompletedRow({ card }: { card: ReviewCard }) {
+  const isBusy = Boolean(read(busyIds)[card.id])
+  const completedAt = card.completedAt ?? card.updatedAt
+  return (
+    <Box direction="column" gap="xs" padding="sm" border radius="md">
+      <Row justify="between" align="center" gap="xs">
+        <Box grow shrink minWidth={0}>
+          <Text weight="medium" truncate>
+            {card.title}
+          </Text>
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
+          <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>
+            移回待审
+          </Button>
+          <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleArchive(card.id)}>
+            彻底关闭
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="open-external"
+            disabled={isBusy}
+            onPress={() => handleOpen(card.id)}
+          >
+            去查看
+          </Button>
+        </Box>
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Box grow shrink minWidth={0}>
+          <Text size="xs" muted>
+            {cardSubtitle(card)}
+          </Text>
+        </Box>
+        {completedAt > 0 ? (
+          <Text size="xs" muted>
+            <RelativeTime at={completedAt} muted />
+          </Text>
+        ) : null}
+      </Row>
+    </Box>
+  )
+}
+
+function ArchivedRow({ card }: { card: ReviewCard }) {
+  const isBusy = Boolean(read(busyIds)[card.id])
+  return (
+    <Row justify="between" align="center" gap="xs">
+      <Box grow shrink minWidth={0}>
+        <Text size="xs" truncate>
+          {card.title}
+        </Text>
+      </Box>
+      <Box direction="row" shrink={false}>
+        <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleUnarchive(card.id)}>
+          恢复
+        </Button>
+      </Box>
+    </Row>
   )
 }
 
@@ -421,12 +543,12 @@ export default function Panel() {
     focusedWorkspace: null,
     settings: {
       workspaceScope: 'all',
-      showCompleted: false,
+      recentCompletedLimit: 20,
       showLastReply: true,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: 0, working: 0, done: 0 },
+    counts: { review: 0, working: 0, done: 0, archived: 0 },
     refreshedAt: 0,
     error: null
   }
@@ -462,140 +584,175 @@ export default function Panel() {
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
+  // Bot home chats are permanent (unclosable in Orca), so they never show up in 最近完成 / 已关闭.
+  const closableDoneCards = doneCards.filter((c) => !c.botHome)
+  const archivedCards = closableDoneCards.filter((c) => c.archived)
+  const recentLimit = data.settings.recentCompletedLimit
+  const recentCompletedCards =
+    recentLimit > 0
+      ? closableDoneCards
+          .filter((c) => !c.archived)
+          .sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt))
+          .slice(0, recentLimit)
+      : []
+  const showArchivedToggle = archivedCards.length > 0
 
   return (
-    <Stack gap="md">
-      <Row justify="between" align="center" gap="xs">
-        <Row gap="xs" align="center" wrap>
-          <Heading level={2}>审查看板</Heading>
-          <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
-          {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
+    <Box direction="column" minWidth={0}>
+      <Stack gap="md">
+        <Row justify="between" align="center" gap="xs">
+          <Box grow shrink minWidth={0}>
+            <Row gap="xs" align="center" wrap>
+              <Heading level={2}>审查看板</Heading>
+              <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
+              {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
+            </Row>
+          </Box>
+          <Box direction="row" shrink={false}>
+            <IconButton
+              icon="refresh"
+              label="刷新看板"
+              tooltip="立即重新同步对话状态"
+              size="xs"
+              variant="ghost"
+              onPress={() => fetchBoard(true)}
+            />
+          </Box>
         </Row>
-        <IconButton
-          icon="refresh"
-          label="刷新看板"
-          tooltip="立即重新同步对话状态"
-          size="xs"
-          variant="ghost"
-          onPress={() => fetchBoard(true)}
+
+        <Select
+          label="筛选工作区"
+          labelHidden
+          value={validFilter}
+          options={wsOptions}
+          onChange={(val) => {
+            set(workspaceFilter, val)
+            set(notice, null)
+          }}
         />
-      </Row>
 
-      <Select
-        label="筛选工作区"
-        labelHidden
-        value={validFilter}
-        options={wsOptions}
-        onChange={(val) => {
-          set(workspaceFilter, val)
-          set(notice, null)
-        }}
-      />
+        {data.error ? (
+          <Callout tone="danger" title="同步受阻" icon="error">
+            <Text size="xs">{data.error}</Text>
+          </Callout>
+        ) : null}
 
-      {data.error ? (
-        <Callout tone="danger" title="同步受阻" icon="error">
-          <Text size="xs">{data.error}</Text>
-        </Callout>
-      ) : null}
+        {msg ? (
+          <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
+            <Row justify="between" align="center" gap="xs">
+              <Box grow shrink minWidth={0}>
+                <Text size="xs">{msg.text}</Text>
+              </Box>
+              <IconButton icon="close" label="关闭提示" size="xs" variant="ghost" onPress={() => set(notice, null)} />
+            </Row>
+          </Callout>
+        ) : null}
 
-      {msg ? (
-        <Callout tone={msg.tone} icon={msg.tone === 'danger' ? 'error' : msg.tone === 'success' ? 'check' : 'info'}>
-          <Row justify="between" align="center" gap="xs">
-            <Text size="xs">{msg.text}</Text>
-            <IconButton icon="close" label="关闭提示" size="xs" variant="ghost" onPress={() => set(notice, null)} />
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>待我审查</Heading>
+            <Text size="xs" muted>
+              {reviewCards.length} 条
+            </Text>
           </Row>
-        </Callout>
-      ) : null}
 
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>待我审查</Heading>
-          <Text size="xs" muted>
-            {reviewCards.length} 条
-          </Text>
-        </Row>
-
-        {reviewCards.length === 0 ? (
-          <EmptyState
-            icon="check"
-            title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
-            description={
-              effectiveWorkspace && data.counts.review > 0
-                ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
-                : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
-            }
-          >
-            {effectiveWorkspace && data.counts.review > 0 ? (
-              <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
-                {`查看全部工作区（${data.counts.review}）`}
-              </Button>
-            ) : null}
-          </EmptyState>
-        ) : (
-          <Stack gap="xs">
-            {reviewCards.map((card) => (
-              <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-            ))}
-          </Stack>
-        )}
-      </Stack>
-
-      <Separator />
-
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Heading level={3}>进行中</Heading>
-          <Text size="xs" muted>
-            {workingCards.length} 条
-          </Text>
-        </Row>
-
-        {workingCards.length === 0 ? (
-          <Text size="xs" muted>
-            当前没有正在运行的对话。
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {workingCards.map((card) => (
-              <WorkingCardView key={card.id} card={card} />
-            ))}
-          </Stack>
-        )}
-      </Stack>
-
-      {data.settings.showCompleted ? (
-        <Stack gap="xs">
-          <Separator />
-          <Collapsible title={`已完成（${doneCards.length}）`} defaultOpen={false}>
-            {doneCards.length === 0 ? (
-              <Text size="xs" muted>
-                暂无已确认完成的对话。
-              </Text>
-            ) : (
-              <Stack gap="xs">
-                {doneCards.map((card) => {
-                  const isBusy = Boolean(read(busyIds)[card.id])
-                  return (
-                    <Row key={card.id} justify="between" align="center" gap="xs">
-                      <Stack gap="none">
-                        <Text size="xs" truncate>
-                          {card.title}
-                        </Text>
-                        <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
-                        </Text>
-                      </Stack>
-                      <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>
-                        移回待审
-                      </Button>
-                    </Row>
-                  )
-                })}
-              </Stack>
-            )}
-          </Collapsible>
+          {reviewCards.length === 0 ? (
+            <EmptyState
+              icon="check"
+              title={effectiveWorkspace ? `「${effectiveWorkspace}」暂无待审查` : '暂无待审查对话'}
+              description={
+                effectiveWorkspace && data.counts.review > 0
+                  ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
+                  : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
+              }
+            >
+              {effectiveWorkspace && data.counts.review > 0 ? (
+                <Button size="xs" variant="outline" onPress={() => set(workspaceFilter, ALL_WORKSPACES)}>
+                  {`查看全部工作区（${data.counts.review}）`}
+                </Button>
+              ) : null}
+            </EmptyState>
+          ) : (
+            <Stack gap="xs">
+              {reviewCards.map((card) => (
+                <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
+              ))}
+            </Stack>
+          )}
         </Stack>
-      ) : null}
-    </Stack>
+
+        <Separator />
+
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>进行中</Heading>
+            <Text size="xs" muted>
+              {workingCards.length} 条
+            </Text>
+          </Row>
+
+          {workingCards.length === 0 ? (
+            <Text size="xs" muted>
+              当前没有正在运行的对话。
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {workingCards.map((card) => (
+                <WorkingCardView key={card.id} card={card} />
+              ))}
+            </Stack>
+          )}
+        </Stack>
+
+        {recentLimit > 0 ? (
+          <>
+            <Separator />
+            <Stack gap="sm">
+              <Row justify="between" align="center">
+                <Heading level={3}>最近完成</Heading>
+                <Text size="xs" muted>
+                  {recentCompletedCards.length} 条
+                </Text>
+              </Row>
+
+              {recentCompletedCards.length === 0 ? (
+                <Text size="xs" muted>
+                  暂无已完成的对话；确认完成或移回的对话会出现在这里。
+                </Text>
+              ) : (
+                <Box direction="column" minWidth={0} maxHeight={320} scroll="y">
+                  <Stack gap="xs">
+                    {recentCompletedCards.map((card) => (
+                      <RecentCompletedRow key={card.id} card={card} />
+                    ))}
+                  </Stack>
+                </Box>
+              )}
+
+              {showArchivedToggle ? (
+                <Stack gap="xs">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onPress={() => set(archivedExpanded, !read(archivedExpanded))}
+                  >
+                    {`已关闭 ${archivedCards.length} 条`}
+                  </Button>
+                  {read(archivedExpanded) ? (
+                    <Box direction="column" maxHeight={200} scroll="y">
+                      <Stack gap="xs">
+                        {archivedCards.map((card) => (
+                          <ArchivedRow key={card.id} card={card} />
+                        ))}
+                      </Stack>
+                    </Box>
+                  ) : null}
+                </Stack>
+              ) : null}
+            </Stack>
+          </>
+        ) : null}
+      </Stack>
+    </Box>
   )
 }

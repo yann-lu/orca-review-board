@@ -23,6 +23,8 @@ export interface LiveSession {
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
+  /** True when this session is a Bot's permanent home chat (cannot be closed in Orca, so it never belongs in 「最近完成」). */
+  isBotHomeChat?: boolean
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
   prompt?: string
   /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
@@ -68,8 +70,19 @@ export interface ReviewCard {
   title: string
   replyPreview: string
   updatedAt: number
+  /**
+   * Epoch ms when this card's current turn/state began (Orca `stateStartedAt`), or null when unknown.
+   * Stable for the whole turn — unlike `updatedAt`, which is a heartbeat flushed every few seconds.
+   */
+  stateStartedAt: number | null
   reviewSinceAt: number | null
   completedAt: number | null
+  /** True when this card belongs to a Bot's permanent home chat (hidden from 最近完成 / 已关闭 lists). */
+  botHome: boolean
+  /** True when the user has permanently closed (archived) this completed card. */
+  archived: boolean
+  /** Epoch ms when the card was archived, or null when it is not archived. */
+  archivedAt: number | null
 }
 
 export interface WorkspaceOption {
@@ -81,7 +94,8 @@ export interface WorkspaceOption {
 
 export interface BoardSettingsView {
   workspaceScope: WorkspaceScopeSetting
-  showCompleted: boolean
+  /** How many recent completed cards to load (0 hides the whole 「最近完成」 block, max 200); the list scrolls. */
+  recentCompletedLimit: number
   showLastReply: boolean
   notifyOnReviewReady: boolean
   hiddenWorkspaces: string[]
@@ -96,6 +110,8 @@ export interface BoardSnapshot {
     review: number
     working: number
     done: number
+    /** Completed cards the user has permanently closed (archived). */
+    archived: number
   }
   refreshedAt: number
   error: string | null
@@ -128,6 +144,14 @@ declare module 'orca' {
       output: ActionResult
     }
     'card.open': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.archive': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.unarchive': {
       input: { id: string }
       output: ActionResult
     }

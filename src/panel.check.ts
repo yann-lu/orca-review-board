@@ -4,6 +4,31 @@ import type { BoardSnapshot } from './protocol'
 
 const now = Date.UTC(2026, 11, 5, 1, 10, 0)
 
+/** Extra done cards so `orca plugin check` renders the 「最近完成」 scroll area with more than a few rows. */
+const extraDoneCards = Array.from({ length: 8 }, (_, i) => ({
+  id: `s-extra-${i + 1}`,
+  kind: 'chat' as const,
+  agent: 'claude',
+  rawState: 'done' as const,
+  bucket: 'done' as const,
+  needsDecision: false,
+  activeChildCount: 0,
+  waitingForChildren: false,
+  worktreeId: 'wt-3',
+  workspace: '运维脚本',
+  repo: 'infra-ops',
+  paneKey: `p-extra-${i + 1}`,
+  title: `历史完成项 ${i + 1}：日志与告警回归复测`,
+  replyPreview: '复测通过，已归档到最近完成。',
+  updatedAt: now - (i + 3) * 60 * 60 * 1000,
+  stateStartedAt: null,
+  reviewSinceAt: null,
+  completedAt: now - (i + 2) * 60 * 60 * 1000,
+  botHome: false,
+  archived: false,
+  archivedAt: null
+}))
+
 function makeSnapshot(overrides: Partial<BoardSnapshot> = {}): BoardSnapshot {
   return {
     cards: [],
@@ -14,12 +39,12 @@ function makeSnapshot(overrides: Partial<BoardSnapshot> = {}): BoardSnapshot {
     focusedWorkspace: '后端接口服务',
     settings: {
       workspaceScope: 'all',
-      showCompleted: false,
+      recentCompletedLimit: 20,
       showLastReply: true,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: 0, working: 0, done: 0 },
+    counts: { review: 0, working: 0, done: 0, archived: 0 },
     refreshedAt: now,
     error: null,
     ...overrides
@@ -53,8 +78,12 @@ export default defineCheck({
               title: '首页导航与交互方案确认',
               replyPreview: '已整理好两版首屏导航文案和按钮层级，请确认采用方案一还是方案二后再推送上线。',
               updatedAt: now - 3 * 60 * 1000,
+              stateStartedAt: null,
               reviewSinceAt: now - 3 * 60 * 1000,
-              completedAt: null
+              completedAt: null,
+              botHome: false,
+              archived: false,
+              archivedAt: null
             },
             {
               id: 's-2',
@@ -72,8 +101,12 @@ export default defineCheck({
               title: '登录鉴权中间件重构',
               replyPreview: '已完成会话刷新与权限中间件拆分，42 项集成测试全部通过，可以开始代码审查。',
               updatedAt: now - 12 * 60 * 1000,
+              stateStartedAt: null,
               reviewSinceAt: now - 12 * 60 * 1000,
-              completedAt: null
+              completedAt: null,
+              botHome: false,
+              archived: false,
+              archivedAt: null
             },
             {
               id: 's-3',
@@ -91,8 +124,12 @@ export default defineCheck({
               title: '多路并发压测与日志排查',
               replyPreview: '',
               updatedAt: now - 45 * 1000,
+              stateStartedAt: now - 12 * 60 * 1000,
               reviewSinceAt: null,
-              completedAt: null
+              completedAt: null,
+              botHome: false,
+              archived: false,
+              archivedAt: null
             },
             {
               id: 's-4',
@@ -110,26 +147,54 @@ export default defineCheck({
               title: '容器镜像构建提速排查',
               replyPreview: '构建耗时已从 8 分钟降到 90 秒。',
               updatedAt: now - 2 * 60 * 60 * 1000,
+              stateStartedAt: null,
               reviewSinceAt: null,
-              completedAt: now - 60 * 60 * 1000
+              completedAt: now - 60 * 60 * 1000,
+              botHome: false,
+              archived: false,
+              archivedAt: null
             }
           ],
-          counts: { review: 2, working: 1, done: 1 }
+          counts: { review: 2, working: 1, done: 1, archived: 0 }
         })
     }
   },
-  with_completed_enabled: {
+  recent_completed: {
     requests: {
       'board.get': () =>
         makeSnapshot({
           settings: {
             workspaceScope: 'all',
-            showCompleted: true,
+            recentCompletedLimit: 20,
             showLastReply: true,
             notifyOnReviewReady: false,
             hiddenWorkspaces: []
           },
           cards: [
+            {
+              // A Bot's permanent home chat completes constantly; it must not clutter 「最近完成」.
+              id: 's-bot-home',
+              kind: 'chat',
+              agent: 'cursor',
+              rawState: 'done',
+              bucket: 'done',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-bot',
+              workspace: '个人杂项助手',
+              repo: 'Bots',
+              paneKey: 'p-bot-home',
+              title: '主聊天',
+              replyPreview: '常驻主聊天已回复。',
+              updatedAt: now - 30 * 1000,
+              stateStartedAt: null,
+              reviewSinceAt: null,
+              completedAt: now - 20 * 1000,
+              botHome: true,
+              archived: false,
+              archivedAt: null
+            },
             {
               id: 's-4',
               kind: 'chat',
@@ -143,14 +208,41 @@ export default defineCheck({
               workspace: '运维脚本',
               repo: 'infra-ops',
               paneKey: 'p-4',
-              title: '容器镜像构建提速排查',
+              title: '继续在同一个工作区（/Users/luyan/workspace/workspace_2026/orca-review-board）做布局修复验证',
               replyPreview: '构建耗时已从 8 分钟降到 90 秒。',
               updatedAt: now - 2 * 60 * 60 * 1000,
+              stateStartedAt: null,
               reviewSinceAt: null,
-              completedAt: now - 60 * 60 * 1000
+              completedAt: now - 60 * 60 * 1000,
+              botHome: false,
+              archived: false,
+              archivedAt: null
+            },
+            ...extraDoneCards,
+            {
+              id: 's-5',
+              kind: 'chat',
+              agent: 'codex',
+              rawState: 'done',
+              bucket: 'done',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-2',
+              workspace: '后端接口服务',
+              repo: 'acme-platform',
+              paneKey: 'p-5',
+              title: '登录日志脱敏脚本',
+              replyPreview: '脱敏规则已覆盖手机号与邮箱字段。',
+              updatedAt: now - 5 * 60 * 60 * 1000,
+              stateStartedAt: null,
+              reviewSinceAt: null,
+              completedAt: now - 4 * 60 * 60 * 1000,
+              archived: true,
+              archivedAt: now - 3 * 60 * 60 * 1000
             }
           ],
-          counts: { review: 0, working: 0, done: 1 }
+          counts: { review: 0, working: 0, done: 3 + extraDoneCards.length, archived: 1 }
         })
     }
   }

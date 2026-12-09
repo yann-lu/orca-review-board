@@ -10,8 +10,19 @@ export interface FocusNativeChatOptions {
   initialDelayMs?: number
 }
 
+/** Real conversation title of one Bot chat (`orca bot chats --json`), keyed by its session id. */
+export interface BotChatTitleEntry {
+  title: string
+  home: boolean
+}
+
+/** Bot name -> (bare session id -> real title) map, as returned by `listBotChatTitles`. */
+export type BotChatTitlesByBot = ReadonlyMap<string, ReadonlyMap<string, BotChatTitleEntry>>
+
 export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
+  /** Real per-chat titles of a Bot (`orca agent list` only reports the Bot's own name as `title`). */
+  listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -106,6 +117,72 @@ export function bareSessionId(id: string | null | undefined): string {
 export function formatSessionRef(sessionId: string): string {
   const bare = sessionId.replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim()
   return `orca_session_id:${bare}`
+}
+
+/** Raw row shape of `orca bot chats --bot <name> --all --json` (`result.chats[]`). */
+export type RawBotChatRow = {
+  id?: string | null
+  title?: string | null
+  home?: boolean | null
+  closed?: boolean | null
+}
+
+/**
+ * Pure parser: builds `bareSessionId -> { title, home }` from `orca bot chats --json` rows.
+ * Rows without an id, or with a null/blank title, are skipped so callers keep the Bot name fallback —
+ * except Home chats, whose real title is usually just `Home` and which render as `主聊天`.
+ * A row titled `Home` with `home: false` is an older Home Chat replaced by a newer one: treat it as home too,
+ * so the board shows 「主聊天」 instead of a stray English `Home`.
+ */
+export function parseBotChatTitles(raw: unknown): Map<string, BotChatTitleEntry> {
+  const rows = ((raw as { chats?: RawBotChatRow[] } | null)?.chats ?? []) as RawBotChatRow[]
+  const titles = new Map<string, BotChatTitleEntry>()
+  for (const row of rows) {
+    const sid = bareSessionId(row?.id)
+    if (!sid) continue
+    const title = (row?.title || '').trim()
+    const home = row?.home === true || /^home$/i.test(title)
+    if (!title && !home) continue
+    titles.set(sid, { title, home })
+  }
+  return titles
+}
+
+/**
+ * Pure merge: overrides `title` on Bot sessions whose real chat title is known, leaving every other
+ * session (non-Bot chats, terminals, and Bot chats without a resolvable title) exactly as it was.
+ * Home chats become `主聊天` since its real title is usually just `Home`.
+ */
+export function applyBotChatTitles(
+  sessions: readonly LiveSession[],
+  titlesByBot: BotChatTitlesByBot
+): LiveSession[] {
+  if (titlesByBot.size === 0) return [...sessions]
+  // Bot names may differ only by case between `worktree ps` and `bot chats`; normalize both sides.
+  const byLowerBot = new Map<string, ReadonlyMap<string, BotChatTitleEntry>>()
+  for (const [bot, map] of titlesByBot.entries()) {
+    const key = bot.trim().toLowerCase()
+    if (key && !byLowerBot.has(key)) byLowerBot.set(key, map)
+  }
+  return sessions.map((s) => {
+    const bot = (s.botName || '').trim().toLowerCase()
+    if (!bot) return s
+    const perBot = byLowerBot.get(bot)
+    if (!perBot) return s
+    const hit = perBot.get(bareSessionId(s.id))
+    if (!hit) return s
+    // Older Home Chats keep `home: false` with a literal `Home` title; both must read as 「主聊天」.
+    const isHome = hit.home || /^home$/i.test(hit.title.trim())
+    const nextTitle = isHome ? '主聊天' : hit.title.trim()
+    if (!nextTitle) return s
+    if (isHome) {
+      // Mark the Bot's permanent home chat so the panel can keep it out of 「最近完成」/「已关闭」.
+      if (s.title === nextTitle && s.isBotHomeChat) return s
+      return { ...s, title: nextTitle, isBotHomeChat: true }
+    }
+    if (nextTitle === s.title) return s
+    return { ...s, title: nextTitle }
+  })
 }
 
 /** Extracts `<orcaSessionId>` from a structured pane key (`structured-agent-session-<uuid>:<convId>`). */
@@ -1060,9 +1137,40 @@ export function applyWorktreeHierarchy(
 
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
 const MAX_LAUNCH_PROBES_PER_POLL = 4
+/** `orca bot chats` is a full CLI round-trip per Bot; 15s polling must not re-run it every refresh. */
+const BOT_CHAT_TITLES_TTL_MS = 60_000
+
+/** True when a cached Bot chat-title map is still inside its TTL (pure helper for tests). */
+export function isBotChatTitleCacheFresh(at: number, now: number, ttlMs = BOT_CHAT_TITLES_TTL_MS): boolean {
+  if (!Number.isFinite(at) || at <= 0) return false
+  return now - at < ttlMs
+}
 
 export function createOrcaCliAdapter(): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+  const botChatTitleCache = new Map<string, { at: number; map: Map<string, BotChatTitleEntry> }>()
+
+  async function listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>> {
+    const bot = (botName || '').trim()
+    if (!bot) return new Map()
+    const cached = botChatTitleCache.get(bot)
+    if (cached && isBotChatTitleCacheFresh(cached.at, Date.now())) return cached.map
+    const res = await runOrcaJson(['bot', 'chats', '--bot', bot, '--all', '--json'], 15000, tmpdir())
+    // Never throw: without titles the cards simply keep the Bot name as before.
+    const map = res.ok ? parseBotChatTitles(res.result) : new Map<string, BotChatTitleEntry>()
+    // Cache failures too, so a broken Bot does not spawn a CLI call on every 15s poll.
+    botChatTitleCache.set(bot, { at: Date.now(), map })
+    return map
+  }
+
+  async function withBotChatTitles(enriched: LiveSession[]): Promise<LiveSession[]> {
+    const bots = [...new Set(enriched.map((s) => (s.botName || '').trim()).filter(Boolean))]
+    if (bots.length === 0) return enriched
+    const resolved = await Promise.all(
+      bots.map(async (bot): Promise<[string, Map<string, BotChatTitleEntry>]> => [bot, await listBotChatTitles(bot)])
+    )
+    return applyBotChatTitles(enriched, new Map(resolved))
+  }
 
   async function tryClickNativeChat(
     title: string,
@@ -1264,10 +1372,13 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
 
       if (launchDelegations.size === 0) {
-        return initialEnriched
+        return withBotChatTitles(initialEnriched)
       }
-      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations)
+      const enriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations)
+      return withBotChatTitles(enriched)
     },
+
+    listBotChatTitles,
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
       const bot = botName.trim()

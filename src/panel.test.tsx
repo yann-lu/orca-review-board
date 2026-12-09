@@ -5,7 +5,7 @@ import * as panelModule from './panel'
 let panel: TestPanel | undefined
 afterEach(() => panel?.unmount())
 
-function sampleSnapshot(showCompleted = false): BoardSnapshot {
+function sampleSnapshot(recentCompletedLimit = 5): BoardSnapshot {
   return {
     cards: [
       {
@@ -24,8 +24,12 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         title: '首页导航改版',
         replyPreview: '首屏方案已经改好，等你确认。',
         updatedAt: 1796400000000,
+        stateStartedAt: null,
         reviewSinceAt: 1796400000000,
-        completedAt: null
+        completedAt: null,
+        botHome: false,
+        archived: false,
+        archivedAt: null
       },
       {
         id: 'c-working',
@@ -43,8 +47,12 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         title: '自动化部署流水线重构',
         replyPreview: '',
         updatedAt: 1796400100000,
+        stateStartedAt: 1796400000000,
         reviewSinceAt: null,
-        completedAt: null
+        completedAt: null,
+        botHome: false,
+        archived: false,
+        archivedAt: null
       },
       {
         id: 'c-done',
@@ -62,8 +70,12 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
         title: '日志采集与告警复测',
         replyPreview: '已完成。',
         updatedAt: 1796390000000,
+        stateStartedAt: null,
         reviewSinceAt: null,
-        completedAt: 1796395000000
+        completedAt: 1796395000000,
+        botHome: false,
+        archived: false,
+        archivedAt: null
       }
     ],
     workspaces: [
@@ -73,20 +85,20 @@ function sampleSnapshot(showCompleted = false): BoardSnapshot {
     focusedWorkspace: '前端改版',
     settings: {
       workspaceScope: 'all',
-      showCompleted,
+      recentCompletedLimit,
       showLastReply: true,
       notifyOnReviewReady: false,
       hiddenWorkspaces: []
     },
-    counts: { review: 1, working: 1, done: 1 },
+    counts: { review: 1, working: 1, done: 1, archived: 0 },
     refreshedAt: 1796400100000,
     error: null
   }
 }
 
-test('hides Completed module by default and completes a review card on button press', async () => {
+test('shows 最近完成 by default and completes a review card on button press', async () => {
   let completedCalled: string | null = null
-  const snap = sampleSnapshot(false)
+  const snap = sampleSnapshot()
   const host = mockHost({
     requests: {
       'board.get': () => snap,
@@ -96,7 +108,7 @@ test('hides Completed module by default and completes a review card on button pr
         const next: BoardSnapshot = {
           ...snap,
           cards: snap.cards.map((c) => (c.id === id ? { ...c, bucket: 'done', completedAt: 1796400200000 } : c)),
-          counts: { review: 0, working: 1, done: 2 }
+          counts: { review: 0, working: 1, done: 2, archived: 0 }
         }
         return { ok: true, message: '已确认完成', snapshot: next }
       }
@@ -105,24 +117,28 @@ test('hides Completed module by default and completes a review card on button pr
 
   panel = await mount(panelModule, { host })
 
-  // Shows Review and Working, hides Completed completely.
+  // Review, Working, and the persistent 最近完成 block (with the done card) are all visible.
   assert.ok(panel.find({ text: /首页导航改版/ }))
   assert.ok(panel.find({ text: /自动化部署流水线重构/ }))
-  assert.equal(panel.find({ text: /日志采集与告警复测/ }), null)
-  assert.equal(panel.find({ text: /已完成（/ }), null)
+  assert.ok(panel.find({ text: /最近完成/ }))
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
 
-  // Press 确认完成 -> disappears from Review without leaving a stale banner.
+  // Press 确认完成 -> leaves the review queue (no more 确认完成 button) and lands in 最近完成 without a stale banner.
   await panel.press({ role: 'button', text: /确认完成/ })
   assert.equal(completedCalled, 'c-review')
-  assert.equal(panel.find({ text: /首页导航改版/ }), null)
+  assert.equal(panel.find({ role: 'button', text: /确认完成/ }), null)
   assert.equal(panel.find({ text: /已确认完成/ }), null)
+  // Two done cards are now listed in 最近完成 (the newly completed one + the sample done card).
+  assert.ok(panel.find({ text: /首页导航改版/ }))
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
+  assert.equal(panel.find({ role: 'button', text: /彻底关闭/ })?.text, '彻底关闭')
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
 })
 
-test('filters cards by workspace selection and shows Completed only when enabled', async () => {
-  const snap = sampleSnapshot(true)
+test('filters cards by workspace selection inside the recent-completed block', async () => {
+  const snap = sampleSnapshot()
   const host = mockHost({
     requests: {
       'board.get': () => snap
@@ -130,17 +146,269 @@ test('filters cards by workspace selection and shows Completed only when enabled
   })
 
   panel = await mount(panelModule, { host })
-  assert.ok(panel.find({ text: /已完成（1）/ }))
+  assert.ok(panel.find({ text: /最近完成/ }))
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
 
   await panel.select({ label: '筛选工作区' }, '前端改版')
   assert.ok(panel.find({ text: /首页导航改版/ }))
   assert.equal(panel.find({ text: /自动化部署流水线重构/ }), null)
+  // The done card lives in another workspace, so it drops out of the filtered list.
+  assert.equal(panel.find({ text: /日志采集与告警复测/ }), null)
 
   // Selecting a workspace with 0 review cards shows quick jump back to all workspaces.
   await panel.select({ label: '筛选工作区' }, '后端接口服务')
   assert.ok(panel.find({ role: 'button', text: /查看全部工作区（1）/ }))
   await panel.press({ role: 'button', text: /查看全部工作区（1）/ })
   assert.ok(panel.find({ text: /首页导航改版/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('Bot home chats are excluded from 最近完成 but still show in 待我审查 if they land there', async () => {
+  const base = sampleSnapshot(20)
+  const botHomeDone = {
+    ...base.cards[2],
+    id: 'c-bot-home',
+    title: '主聊天',
+    workspace: '个人杂项助手',
+    paneKey: 'p-bot-home',
+    completedAt: 1796400090000,
+    updatedAt: 1796400090000,
+    botHome: true
+  }
+  const snap: BoardSnapshot = {
+    ...base,
+    cards: [base.cards[0], botHomeDone, base.cards[2]],
+    counts: { review: 1, working: 0, done: 2, archived: 0 }
+  }
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  // The ordinary done card is listed, the Bot home chat is not — even though it is the newest completion.
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
+  assert.equal(panel.find({ text: /主聊天/ }), null)
+  assert.ok(panel.find({ text: /最近完成/ }))
+
+  // Same card, now waiting for review: 待我审查 must still surface it (only 最近完成 is filtered).
+  panel?.unmount()
+  const reviewSnap: BoardSnapshot = {
+    ...snap,
+    cards: [base.cards[0], { ...botHomeDone, bucket: 'review', completedAt: null, reviewSinceAt: 1796400090000 }],
+    counts: { review: 2, working: 0, done: 0, archived: 0 }
+  }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => reviewSnap } }) })
+  assert.ok(panel.find({ text: /主聊天/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('archiving a recent-completed card hides it and exposes the 已关闭 list with 恢复', async () => {
+  let archivedId: string | null = null
+  const snap = sampleSnapshot()
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'card.archive': (input: unknown) => {
+        const { id } = input as { id: string }
+        archivedId = id
+        const archivedAt = 1796400300000
+        const next: BoardSnapshot = {
+          ...snap,
+          cards: snap.cards.map((c) => (c.id === id ? { ...c, archived: true, archivedAt } : c)),
+          counts: { ...snap.counts, archived: 1 }
+        }
+        return { ok: true, message: '已彻底关闭', snapshot: next }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
+
+  await panel.press({ role: 'button', text: /彻底关闭/ })
+  assert.equal(archivedId, 'c-done')
+  // Quiet success: no notice banner, card gone from 最近完成, 已关闭 counter shown.
+  assert.equal(panel.find({ text: /日志采集与告警复测/ }), null)
+  assert.equal(panel.find({ text: /已彻底关闭/ }), null)
+  assert.ok(panel.find({ role: 'button', text: /已关闭 1 条/ }))
+  // Archived rows only appear after expanding.
+  assert.equal(panel.find({ role: 'button', text: /恢复/ }), null)
+
+  await panel.press({ role: 'button', text: /已关闭 1 条/ })
+  assert.ok(panel.find({ text: /日志采集与告警复测/ }))
+  assert.ok(panel.find({ role: 'button', text: /恢复/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('recentCompletedLimit 0 hides the whole 最近完成 block', async () => {
+  const snap = sampleSnapshot(0)
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.equal(panel.find({ text: /最近完成/ }), null)
+  assert.equal(panel.find({ text: /日志采集与告警复测/ }), null)
+  assert.ok(panel.find({ text: /首页导航改版/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+function manyDoneSnapshot(count: number, limit: number): BoardSnapshot {
+  const cards: BoardSnapshot['cards'] = []
+  for (let i = 0; i < count; i += 1) {
+    cards.push({
+      id: `c-done-${i}`,
+      kind: 'chat',
+      agent: 'claude',
+      rawState: 'done',
+      bucket: 'done',
+      needsDecision: false,
+      activeChildCount: 0,
+      waitingForChildren: false,
+      worktreeId: `wt-${i}`,
+      workspace: `工作区 ${i}`,
+      repo: 'acme-platform',
+      paneKey: `p-${i}`,
+      title: `已完成对话 ${i}`,
+      replyPreview: '已完成。',
+      updatedAt: 1796400000000 - i * 1000,
+      stateStartedAt: null,
+      reviewSinceAt: null,
+      completedAt: 1796400000000 - i * 1000,
+      botHome: false,
+      archived: false,
+      archivedAt: null
+    })
+  }
+  return {
+    cards,
+    workspaces: [],
+    focusedWorkspace: null,
+    settings: {
+      workspaceScope: 'all',
+      recentCompletedLimit: limit,
+      showLastReply: true,
+      notifyOnReviewReady: false,
+      hiddenWorkspaces: []
+    },
+    counts: { review: 0, working: 0, done: count, archived: 0 },
+    refreshedAt: 1796400100000,
+    error: null
+  }
+}
+
+function findScrollBox(tree: unknown, maxHeight: number, scroll: 'y'): boolean {
+  if (!tree || typeof tree !== 'object') return false
+  const node = tree as { props?: Record<string, unknown>; children?: unknown[] }
+  if (node.props?.maxHeight === maxHeight && node.props?.scroll === scroll) return true
+  return (node.children ?? []).some((child) => findScrollBox(child, maxHeight, scroll))
+}
+
+test('recentCompletedLimit 20 renders more than five completed cards inside a scroll area', async () => {
+  const snap = manyDoneSnapshot(12, 20)
+  const host = mockHost({ requests: { 'board.get': () => snap } })
+
+  panel = await mount(panelModule, { host })
+
+  assert.ok(panel.find({ text: /最近完成/ }))
+  assert.ok(panel.find({ text: /已完成对话 0/ }))
+  assert.ok(panel.find({ text: /已完成对话 11/ }))
+  assert.ok(panel.findAll({ text: /已完成对话 \d+/ }).length >= 12)
+  assert.ok(findScrollBox(panel.tree(), 320, 'y'))
+  // The archived list is collapsed, so its own scroll area does not exist yet.
+  assert.equal(findScrollBox(panel.tree(), 200, 'y'), false)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('expanded 已关闭 list is wrapped in its own scroll area', async () => {
+  const base = manyDoneSnapshot(3, 20)
+  const snap: BoardSnapshot = {
+    ...base,
+    cards: base.cards.map((c, i) => (i === 0 ? { ...c, archived: true, archivedAt: 1796400050000 } : c)),
+    counts: { ...base.counts, archived: 1 }
+  }
+  const host = mockHost({ requests: { 'board.get': () => snap } })
+
+  panel = await mount(panelModule, { host })
+  assert.equal(findScrollBox(panel.tree(), 200, 'y'), false)
+
+  await panel.press({ role: 'button', text: /已关闭 1 条/ })
+  assert.ok(panel.find({ role: 'button', text: /恢复/ }))
+  assert.ok(findScrollBox(panel.tree(), 200, 'y'))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('card subtitle drops the duplicated workspace name when the title falls back to the Bot name', async () => {
+  const base = manyDoneSnapshot(1, 20)
+  const botCard = { ...base.cards[0], title: '个人杂项助手', workspace: '个人杂项助手', agent: 'cursor' }
+  const host = mockHost({
+    requests: {
+      'board.get': () => ({
+        ...base,
+        cards: [botCard],
+        counts: { review: 0, working: 0, done: 1, archived: 0 }
+      })
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+
+  // Title is drawn once; the subtitle only carries the Agent, never `个人杂项助手 / Cursor`.
+  assert.equal(panel.find({ text: /个人杂项助手 \/ Cursor/ }), null)
+  assert.ok(panel.find({ text: /^Cursor$/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+function workingSnapshot(cardOverrides: Record<string, unknown> = {}): BoardSnapshot {
+  const base = sampleSnapshot()
+  const working = { ...base.cards[1], ...cardOverrides }
+  return {
+    ...base,
+    cards: [working],
+    counts: { review: 0, working: 1, done: 0, archived: 0 }
+  }
+}
+
+test('working card shows 已运行 from the stable stateStartedAt instead of a jittering 几秒前', async () => {
+  const startedAt = Date.now() - 125_000
+  const snap = workingSnapshot({ stateStartedAt: startedAt, updatedAt: Date.now() - 2000 })
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+
+  const row = panel.find({ text: /已运行/ })
+  assert.ok(row, 'working card renders the 已运行 duration label')
+  // The duration is derived from stateStartedAt (2m), never from the heartbeat updatedAt ("几秒前").
+  assert.ok(row!.text.includes('2m'), `expected a 2m duration, got: ${row!.text}`)
+  assert.equal(panel.find({ text: /几秒前/ }), null)
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('working card falls back to updatedAt when stateStartedAt is missing', async () => {
+  const updatedAt = Date.now() - 65_000
+  const snap = workingSnapshot({ stateStartedAt: null, updatedAt })
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+
+  const row = panel.find({ text: /已运行/ })
+  assert.ok(row, 'working card still renders 已运行 from updatedAt')
+  assert.ok(row!.text.includes('1m'), `expected a 1m duration, got: ${row!.text}`)
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])

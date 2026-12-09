@@ -13,6 +13,7 @@ import type {
 } from './protocol'
 import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
 import {
+  archiveCard,
   buildCards,
   isWorkspaceHidden,
   markCardDone,
@@ -21,6 +22,7 @@ import {
   parseHiddenWorkspaces,
   reconcileSessions,
   reopenCardToReview,
+  unarchiveCard,
   type PersistedReviewStore
 } from './state'
 
@@ -66,9 +68,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
+      // Missing/unparsable -> default 20; clamp to 0..200 (the manifest cannot declare min/max on a setting).
+      const numericLimit = Number(all.recentCompletedLimit ?? 20)
+      const limit = Number.isFinite(numericLimit) ? Math.floor(numericLimit) : 20
       return {
         workspaceScope: scope,
-        showCompleted: all.showCompleted === true,
+        recentCompletedLimit: Math.min(200, Math.max(0, limit)),
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
@@ -77,7 +82,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       return {
         workspaceScope: 'all',
-        showCompleted: false,
+        recentCompletedLimit: 20,
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
@@ -144,7 +149,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       focusedWorkspace,
       settings: {
         workspaceScope: fullSettings.workspaceScope,
-        showCompleted: fullSettings.showCompleted,
+        recentCompletedLimit: fullSettings.recentCompletedLimit,
         showLastReply: fullSettings.showLastReply,
         notifyOnReviewReady: fullSettings.notifyOnReviewReady,
         hiddenWorkspaces: fullSettings.hiddenWorkspaces
@@ -282,6 +287,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已移回待我审查', snapshot }
+    })
+  )
+
+  orca.panels.handle('card.archive', ({ id }): Promise<ActionResult> =>
+    serial(async () => {
+      if (refreshedAt === 0) await refreshInternal(false)
+      const session = liveSessions.find((s) => s.id === id)
+      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+      const nextStore = archiveCard(await loadStore(), session, Date.now())
+      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const snapshot = await publish(nextStore)
+      return { ok: true, message: '已彻底关闭', snapshot }
+    })
+  )
+
+  orca.panels.handle('card.unarchive', ({ id }): Promise<ActionResult> =>
+    serial(async () => {
+      if (refreshedAt === 0) await refreshInternal(false)
+      const session = liveSessions.find((s) => s.id === id)
+      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
+      const nextStore = unarchiveCard(await loadStore(), id, Date.now())
+      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const snapshot = await publish(nextStore)
+      return { ok: true, message: '已恢复到最近完成', snapshot }
     })
   )
 

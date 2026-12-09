@@ -29,6 +29,8 @@ export interface StoredSessionRecord {
   /** Prompt hash recognized as an agent-launched delegation (survives restarts/transcript scrolling until prompt changes). */
   agentDelegatedPromptHash?: string | null
   manualReopenAt?: number | null
+  /** Epoch ms when the user permanently closed (archived) this completed card; cleared on any return to review. */
+  archivedAt?: number | null
   lastSeenAt: number
 }
 
@@ -159,6 +161,7 @@ function clearPendingFields(): Pick<
   | 'waitingChildrenBaseUpdatedAt'
   | 'waitingChildrenBaseReplyHash'
   | 'childrenClearedAt'
+  | 'archivedAt'
 > {
   return {
     pendingReplyAt: null,
@@ -167,7 +170,9 @@ function clearPendingFields(): Pick<
     waitingForChildren: false,
     waitingChildrenBaseUpdatedAt: null,
     waitingChildrenBaseReplyHash: null,
-    childrenClearedAt: null
+    childrenClearedAt: null,
+    // Every path that re-enters review/working or lands a brand-new completion also drops any archive marker.
+    archivedAt: null
   }
 }
 
@@ -422,6 +427,7 @@ export function reconcileSessions(
         waitingChildrenBaseUpdatedAt: waitingOnly ? s.updatedAt : null,
         waitingChildrenBaseReplyHash: waitingOnly ? replyHash : null,
         childrenClearedAt: null,
+        archivedAt: null,
         ...promptMeta,
         lastSeenAt: options.now
       }
@@ -433,6 +439,12 @@ export function reconcileSessions(
 
     // Rule C: Subordinate worker or Bot/upstream-delegated reply turn -> reviewed by its Bot/coordinator, not user queue.
     if (isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))) {
+      // Rule C rebuilds the record from scratch on every poll, so carry an existing archive marker over explicitly;
+      // a genuinely newer reply (or any other branch here) still drops it through `clearPendingFields()`.
+      const keepArchived =
+        old?.bucket === 'done' &&
+        Boolean(old.archivedAt) &&
+        !hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)
       record = {
         id: s.id,
         bucket: 'done',
@@ -446,6 +458,7 @@ export function reconcileSessions(
         ...clearPendingFields(),
         ...promptMeta,
         pendingHumanTurn: false,
+        ...(keepArchived ? { archivedAt: old?.archivedAt ?? null } : {}),
         lastSeenAt: options.now
       }
       nextRecords[s.id] = record
@@ -732,6 +745,59 @@ export function reopenCardToReview(
 }
 
 /**
+ * Permanently closes (archives) a completed card: it disappears from「最近完成」but stays recoverable from
+ * the「已关闭 N 条」list. Never touches `completedTurnAt` / `completedReplyHash` so the next reconcile
+ * does not mistake archiving for a new reply and bounce the card back into `review`.
+ */
+export function archiveCard(
+  prevInput: PersistedReviewStore,
+  session: LiveSession,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[session.id]
+  if (!existing) return prev
+  return {
+    ...prev,
+    bootstrapped: true,
+    records: {
+      ...prev.records,
+      [session.id]: {
+        ...existing,
+        bucket: 'done',
+        completedAt: existing.completedAt ?? now,
+        archivedAt: now,
+        pendingHumanTurn: false,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+/** Restores an archived card back into「最近完成」by only clearing `archivedAt`. */
+export function unarchiveCard(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[sessionId]
+  if (!existing) return prev
+  return {
+    ...prev,
+    bootstrapped: true,
+    records: {
+      ...prev.records,
+      [sessionId]: {
+        ...existing,
+        archivedAt: null,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+/**
  * Optimistically moves a session to `working` after quick-reply while preserving
  * the pre-reply `session.updatedAt` and reply hash so a stale poll cannot bounce it back.
  */
@@ -760,6 +826,7 @@ export function markCardWorking(
     waitingChildrenBaseUpdatedAt: null,
     waitingChildrenBaseReplyHash: null,
     childrenClearedAt: null,
+    archivedAt: null,
     lastPromptHash: originalSession.prompt?.trim() ? hashText(originalSession.prompt) : (existing?.lastPromptHash ?? null),
     lastHumanPromptAt: now,
     pendingHumanTurn: true,
@@ -777,11 +844,46 @@ export function markCardWorking(
   }
 }
 
+const BUCKET_RANK: Record<ReviewBucket, number> = { review: 0, working: 1, done: 2 }
+
+/** Plain code-unit string comparison so ordering never depends on locale collation. */
+function compareIds(a: ReviewCard, b: ReviewCard): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+/**
+ * Stable card ordering: every bucket has its own *stable* sort key plus an `id` tiebreak, so a
+ * heartbeat-only `updatedAt` bump can never reshuffle the list between two polls.
+ *
+ * - review: needsDecision first, then newest `reviewSinceAt ?? updatedAt`, then id.
+ * - working: newest turn start `stateStartedAt ?? updatedAt` (never the heartbeat alone), then id.
+ * - done: newest `completedAt ?? updatedAt`, then id.
+ * - buckets themselves always render review -> working -> done.
+ */
+function compareCards(a: ReviewCard, b: ReviewCard): number {
+  if (a.bucket !== b.bucket) return BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket]
+  if (a.bucket === 'review') {
+    if (a.needsDecision !== b.needsDecision) return a.needsDecision ? -1 : 1
+    const diff = (b.reviewSinceAt ?? b.updatedAt) - (a.reviewSinceAt ?? a.updatedAt)
+    return diff !== 0 ? diff : compareIds(a, b)
+  }
+  if (a.bucket === 'working') {
+    const diff = (b.stateStartedAt ?? b.updatedAt) - (a.stateStartedAt ?? a.updatedAt)
+    return diff !== 0 ? diff : compareIds(a, b)
+  }
+  const diff = (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt)
+  return diff !== 0 ? diff : compareIds(a, b)
+}
+
 export function buildCards(
   store: PersistedReviewStore,
   sessions: readonly LiveSession[],
   hiddenWorkspaces: readonly string[]
-): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
+): {
+  cards: ReviewCard[]
+  workspaces: WorkspaceOption[]
+  counts: { review: number; working: number; done: number; archived: number }
+} {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
 
@@ -815,8 +917,12 @@ export function buildCards(
       title: s.title || s.workspace || '未命名对话',
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
+      stateStartedAt: s.stateStartedAt && s.stateStartedAt > 0 ? s.stateStartedAt : null,
       reviewSinceAt: rec?.reviewSinceAt ?? null,
-      completedAt: rec?.completedAt ?? null
+      completedAt: rec?.completedAt ?? null,
+      botHome: Boolean(s.isBotHomeChat),
+      archived: Boolean(rec?.archivedAt),
+      archivedAt: rec?.archivedAt ?? null
     })
 
     const ws = wsMap.get(s.workspace) ?? {
@@ -830,15 +936,7 @@ export function buildCards(
     wsMap.set(s.workspace, ws)
   }
 
-  cards.sort((a, b) => {
-    if (a.bucket === 'review' && b.bucket === 'review') {
-      if (a.needsDecision !== b.needsDecision) {
-        return a.needsDecision ? -1 : 1
-      }
-      return (b.reviewSinceAt ?? b.updatedAt) - (a.reviewSinceAt ?? a.updatedAt)
-    }
-    return b.updatedAt - a.updatedAt
-  })
+  cards.sort(compareCards)
 
   const workspaces = [...wsMap.values()].sort((a, b) => {
     if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount
@@ -846,8 +944,11 @@ export function buildCards(
     return a.name.localeCompare(b.name, 'zh-Hans-CN')
   })
 
-  const counts = { review: 0, working: 0, done: 0 }
-  for (const c of cards) counts[c.bucket] += 1
+  const counts = { review: 0, working: 0, done: 0, archived: 0 }
+  for (const c of cards) {
+    counts[c.bucket] += 1
+    if (c.bucket === 'done' && c.archived) counts.archived += 1
+  }
 
   return { cards, workspaces, counts }
 }

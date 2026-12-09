@@ -1,17 +1,23 @@
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import {
+  applyBotChatTitles,
   applyWorktreeHierarchy,
+  bareSessionId,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  isBotChatTitleCacheFresh,
+  isOrcaWorkerPreamble,
+  parseBotChatTitles,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   shouldFallbackToNextClickCandidate,
   shouldRetryClickWithRestoreWindow
 } from './orcaCli'
 import {
+  archiveCard,
   buildCards,
   compactReply,
   emptyStore,
@@ -19,7 +25,8 @@ import {
   markCardWorking,
   parseHiddenWorkspaces,
   reconcileSessions,
-  reopenCardToReview
+  reopenCardToReview,
+  unarchiveCard
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -95,6 +102,109 @@ describe('review state machine', () => {
     const doneAgain = markCardDone(backToReview.store, s2, 6000)
     const reopened = reopenCardToReview(doneAgain, s2, 7000)
     assert.equal(reopened.records['task-2'].bucket, 'review')
+  })
+
+  test('archiveCard keeps a completed card out of 最近完成 until a new reply arrives', () => {
+    const s1 = session({ id: 'task-arch', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '第一版回复' })
+    const init = reconcileSessions(emptyStore(), [s1], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const doneStore = markCardDone(init.store, s1, 3000)
+    const archived = archiveCard(doneStore, s1, 4000)
+
+    const rec = archived.records['task-arch']
+    assert.equal(rec.bucket, 'done')
+    assert.equal(rec.archivedAt, 4000)
+    assert.equal(rec.completedAt, 3000)
+    // Archive must not disturb the completion fingerprint used by the next reconcile.
+    assert.equal(rec.completedTurnAt, doneStore.records['task-arch'].completedTurnAt)
+    assert.equal(rec.completedReplyHash, doneStore.records['task-arch'].completedReplyHash)
+
+    // Repeated reconcile of the same session with no new reply keeps the archive marker.
+    const stillArchived = reconcileSessions(archived, [s1], { now: 5000, seedExistingDoneOnFirstRun: true })
+    assert.equal(stillArchived.store.records['task-arch'].bucket, 'done')
+    assert.equal(stillArchived.store.records['task-arch'].archivedAt, 4000)
+    assert.equal(stillArchived.newlyInReview.length, 0)
+
+    // A brand-new reply wakes it back into review and clears the archive marker.
+    const s2 = session({ id: 'task-arch', rawState: 'done', updatedAt: 6000, lastAssistantMessage: '第二版回复' })
+    const backToReview = reconcileSessions(stillArchived.store, [s2], { now: 6000, seedExistingDoneOnFirstRun: true })
+    assert.equal(backToReview.store.records['task-arch'].bucket, 'review')
+    assert.equal(backToReview.store.records['task-arch'].archivedAt, null)
+    assert.equal(backToReview.newlyInReview.length, 1)
+  })
+
+  test('unarchiveCard restores an archived done card into 最近完成 without touching completion fingerprint', () => {
+    const s1 = session({ id: 'task-undo', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '回复内容' })
+    const init = reconcileSessions(emptyStore(), [s1], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const archived = archiveCard(markCardDone(init.store, s1, 3000), s1, 4000)
+    assert.equal(archived.records['task-undo'].archivedAt, 4000)
+
+    const restored = unarchiveCard(archived, 'task-undo', 5000)
+    assert.equal(restored.records['task-undo'].archivedAt, null)
+    assert.equal(restored.records['task-undo'].bucket, 'done')
+    assert.equal(restored.records['task-undo'].completedAt, 3000)
+    assert.equal(restored.records['task-undo'].lastSeenAt, 5000)
+
+    // Unknown ids are a no-op.
+    assert.deepEqual(unarchiveCard(restored, 'missing-id', 6000), restored)
+  })
+
+  test('buildCards exposes archived flags and counts archived done cards without dropping them', () => {
+    const sessions = [
+      session({ id: 'keep', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '保留' }),
+      session({ id: 'closed', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '关闭' })
+    ]
+    const init = reconcileSessions(emptyStore(), sessions, { now: 3000, seedExistingDoneOnFirstRun: true })
+    const archivedStore = archiveCard(init.store, sessions[1], 4000)
+    const { cards, counts } = buildCards(archivedStore, sessions, [])
+
+    assert.equal(cards.length, 2)
+    const closed = cards.find((c) => c.id === 'closed')!
+    assert.equal(closed.archived, true)
+    assert.equal(closed.archivedAt, 4000)
+    const kept = cards.find((c) => c.id === 'keep')!
+    assert.equal(kept.archived, false)
+    assert.equal(kept.archivedAt, null)
+    assert.equal(counts.done, 2)
+    assert.equal(counts.archived, 1)
+  })
+
+  test('buildCards marks Bot home chats with botHome while ordinary sessions stay false', () => {
+    const sessions = [
+      session({ id: 'bot-home', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '常驻主聊天' }),
+      session({ id: 'normal', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '普通会话' })
+    ]
+    const homeSessions = [sessions[0], { ...sessions[0], id: 'bot-home-marked', isBotHomeChat: true }, sessions[1]]
+    const rec = reconcileSessions(emptyStore(), homeSessions, { now: 3000, seedExistingDoneOnFirstRun: true })
+    const { cards, counts } = buildCards(rec.store, homeSessions, [])
+
+    assert.equal(cards.find((c) => c.id === 'bot-home-marked')!.botHome, true)
+    assert.equal(cards.find((c) => c.id === 'bot-home')!.botHome, false)
+    assert.equal(cards.find((c) => c.id === 'normal')!.botHome, false)
+    // counts stay untouched: bot home cards still count as done internally.
+    assert.equal(counts.done, 3)
+  })
+
+  test('archive survives repeated reconcile of an agent-reviewed done card and drops on its next reply', () => {
+    const sub = session({ id: 'sub-arch', rawState: 'done', hasLiveParent: true, updatedAt: 2000, lastAssistantMessage: '已交卷' })
+    const step1 = reconcileSessions(emptyStore(), [sub], { now: 2000, seedExistingDoneOnFirstRun: true })
+    assert.equal(step1.store.records['sub-arch'].bucket, 'done')
+
+    // Rule C rebuilds the record on every poll, but the archive marker must survive identical replies.
+    const archived = archiveCard(step1.store, sub, 3000)
+    const polled = reconcileSessions(archived, [sub], { now: 9000, seedExistingDoneOnFirstRun: true })
+    assert.equal(polled.store.records['sub-arch'].bucket, 'done')
+    assert.equal(polled.store.records['sub-arch'].archivedAt, 3000)
+
+    // A newer reply still clears it (and, for a delegated turn, stays out of the human review queue).
+    const subReplied = session({
+      id: 'sub-arch',
+      rawState: 'done',
+      hasLiveParent: true,
+      updatedAt: 12_000,
+      lastAssistantMessage: '补充了回归结果'
+    })
+    const afterReply = reconcileSessions(polled.store, [subReplied], { now: 12_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(afterReply.store.records['sub-arch'].archivedAt, null)
   })
 
   test('sending a reply moves card back to working and next done enters review', () => {
@@ -1583,5 +1693,246 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+})
+
+describe('bot chat title resolution', () => {
+  test('parseBotChatTitles keys by bare session id and skips rows without a usable title', () => {
+    const parsed = parseBotChatTitles({
+      bot: '个人杂项助手',
+      chats: [
+        { id: 'd00112ae-7763-4d3f-afd5-43e1da0f4c63', title: 'ecms报表联动crs的改动', home: false },
+        { id: 'c930ff29-6557-48ea-a25e-05f5dd5f7d06', title: 'Home', home: true },
+        { id: '9c2b08e4-c831-41db-9b77-4dfb0127228c', title: null, home: false },
+        { id: 'aa11bb22-cc33-4dd4-8ee5-ff6677889900', title: null, home: true },
+        { id: '', title: '无编号', home: false }
+      ]
+    })
+    assert.equal(parsed.size, 3)
+    assert.deepEqual(parsed.get('d00112ae-7763-4d3f-afd5-43e1da0f4c63'), {
+      title: 'ecms报表联动crs的改动',
+      home: false
+    })
+    assert.deepEqual(parsed.get('c930ff29-6557-48ea-a25e-05f5dd5f7d06'), { title: 'Home', home: true })
+    // A Home chat can come back with a null title; keep it so it still renders as 主聊天.
+    assert.deepEqual(parsed.get('aa11bb22-cc33-4dd4-8ee5-ff6677889900'), { title: '', home: true })
+    assert.equal(parsed.get('9c2b08e4-c831-41db-9b77-4dfb0127228c'), undefined)
+    assert.equal(parseBotChatTitles(null).size, 0)
+  })
+
+  test('applyBotChatTitles replaces Bot titles, maps home chats to 主聊天, falls back and leaves non-Bot sessions alone', () => {
+    const botId = 'd00112ae-7763-4d3f-afd5-43e1da0f4c63'
+    const botHomeId = 'c930ff29-6557-48ea-a25e-05f5dd5f7d06'
+    const botUnknownId = '9c2b08e4-c831-41db-9b77-4dfb0127228c'
+    const plainChat = session({ id: 'plain-chat', title: '登录鉴权中间件重构', botName: undefined })
+    const terminal = session({ id: 'plain-term', kind: 'terminal', title: '构建日志', botName: undefined })
+    const sessions = [
+      session({ id: `chat:${botId}`, title: '个人杂项助手', workspace: '个人杂项助手', botName: '个人杂项助手' }),
+      session({ id: botHomeId, title: '个人杂项助手', workspace: '个人杂项助手', botName: '个人杂项助手' }),
+      session({ id: botUnknownId, title: '个人杂项助手', workspace: '个人杂项助手', botName: '个人杂项助手' }),
+      plainChat,
+      terminal
+    ]
+    const titlesByBot = new Map([
+      [
+        '个人杂项助手',
+        new Map([
+          [bareSessionId(botId), { title: 'ecms报表联动crs的改动', home: false }],
+          [bareSessionId(botHomeId), { title: 'Home', home: true }]
+        ])
+      ]
+    ])
+
+    const merged = applyBotChatTitles(sessions, titlesByBot)
+    assert.equal(merged[0].title, 'ecms报表联动crs的改动')
+    assert.equal(merged[0].isBotHomeChat, undefined)
+    assert.equal(merged[1].title, '主聊天')
+    // Home chats carry the explicit marker so the panel never relies on comparing the title text.
+    assert.equal(merged[1].isBotHomeChat, true)
+    // No title for this chat -> keep the Bot name (never an empty string).
+    assert.equal(merged[2].title, '个人杂项助手')
+    // Non-Bot sessions are untouched, and their identity is preserved.
+    assert.equal(merged[3], plainChat)
+    assert.equal(merged[4], terminal)
+
+    // Unknown bot / blank title maps are a no-op.
+    assert.equal(applyBotChatTitles(sessions, new Map())[0].title, '个人杂项助手')
+    const blankTitle = new Map([['个人杂项助手', new Map([[bareSessionId(botId), { title: '   ', home: false }]])]])
+    assert.equal(applyBotChatTitles(sessions, blankTitle)[0].title, '个人杂项助手')
+    // A Home chat with a null title still becomes 主聊天.
+    const homeOnly = new Map([['个人杂项助手', new Map([[bareSessionId(botId), { title: '', home: true }]])]])
+    assert.equal(applyBotChatTitles(sessions, homeOnly)[0].title, '主聊天')
+    assert.equal(applyBotChatTitles(sessions, homeOnly)[0].isBotHomeChat, true)
+    // Bot names differ only by case between `worktree ps` and `bot chats`.
+    const mixedCase = new Map([
+      ['个人杂项助手', new Map([[bareSessionId(botId), { title: '大小写不敏感', home: false }]])]
+    ])
+    const upper = applyBotChatTitles([session({ id: botId, title: '个人杂项助手', botName: '个人杂项助手' })], mixedCase)
+    assert.equal(upper[0].title, '大小写不敏感')
+    assert.equal(upper[0].isBotHomeChat, undefined)
+  })
+
+  test('a row titled Home with home:false (an older Home Chat) is treated as home and renders as 主聊天', () => {
+    const legacyHomeId = '1188bb5f-67fd-4dc6-9d60-65f2007c5f3c'
+    const parsed = parseBotChatTitles({
+      bot: '个人学习助手',
+      chats: [
+        { id: legacyHomeId, title: 'Home', home: false },
+        { id: '41a3cde3-b0ae-46d3-a512-cd48f18697e9', title: 'Home', home: true },
+        { id: '2ff3a5f5-4ace-42c8-89ca-7c99f0d9a36a', title: 'HomeWork 复盘', home: false }
+      ]
+    })
+    assert.deepEqual(parsed.get(legacyHomeId), { title: 'Home', home: true })
+    assert.deepEqual(parsed.get('41a3cde3-b0ae-46d3-a512-cd48f18697e9'), { title: 'Home', home: true })
+    // Only an exact `Home` title counts; other titles just containing the word stay real titles.
+    assert.deepEqual(parsed.get('2ff3a5f5-4ace-42c8-89ca-7c99f0d9a36a'), { title: 'HomeWork 复盘', home: false })
+
+    const titlesByBot = new Map([['个人学习助手', parsed]])
+    const merged = applyBotChatTitles(
+      [
+        session({ id: legacyHomeId, title: '个人学习助手', workspace: '个人学习助手', botName: '个人学习助手' }),
+        session({ id: '2ff3a5f5-4ace-42c8-89ca-7c99f0d9a36a', title: '个人学习助手', workspace: '个人学习助手', botName: '个人学习助手' })
+      ],
+      titlesByBot
+    )
+    assert.equal(merged[0].title, '主聊天')
+    assert.equal(merged[0].isBotHomeChat, true)
+    assert.equal(merged[1].title, 'HomeWork 复盘')
+    assert.equal(merged[1].isBotHomeChat, undefined)
+
+    // Case-insensitive when the stored title map was built elsewhere.
+    const lowerHome = new Map([['个人学习助手', new Map([[legacyHomeId, { title: 'home', home: false }]])]])
+    const lowerMerged = applyBotChatTitles(
+      [session({ id: legacyHomeId, title: '个人学习助手', botName: '个人学习助手' })],
+      lowerHome
+    )
+    assert.equal(lowerMerged[0].title, '主聊天')
+    assert.equal(lowerMerged[0].isBotHomeChat, true)
+  })
+
+  test('bareSessionId and isOrcaWorkerPreamble normalize ids and detect the supervised worker preamble', () => {
+    assert.equal(bareSessionId('chat:ORCA_SESSION_ID:ABC-123 '), 'abc-123')
+    assert.equal(bareSessionId('orca_session_id:abc-123'), 'abc-123')
+    assert.equal(bareSessionId(' ABC-123 '), 'abc-123')
+    assert.equal(bareSessionId(null), '')
+    assert.equal(bareSessionId(undefined), '')
+
+    assert.equal(isOrcaWorkerPreamble('You are working inside Orca, a multi-agent IDE. Your task ID is: task_1'), true)
+    assert.equal(isOrcaWorkerPreamble('  You are working inside Orca, a multi-agent IDE. Your task ID is: task_2'), true)
+    assert.equal(isOrcaWorkerPreamble('帮我看看这个登录页'), false)
+  })
+
+  test('isBotChatTitleCacheFresh honours the TTL and rejects missing timestamps', () => {
+    assert.equal(isBotChatTitleCacheFresh(1000, 1000 + 59_999, 60_000), true)
+    assert.equal(isBotChatTitleCacheFresh(1000, 1000 + 60_000, 60_000), false)
+    assert.equal(isBotChatTitleCacheFresh(0, 5000, 60_000), false)
+  })
+})
+
+describe('stable card ordering', () => {
+  function workingIds(cards: { id: string }[]): string[] {
+    return cards.map((c) => c.id)
+  }
+
+  test('working cards keep their order when only the heartbeat updatedAt moves', () => {
+    const base = [
+      session({ id: 'w-b', rawState: 'working', stateStartedAt: 5000, updatedAt: 6000, lastAssistantMessage: '' }),
+      session({ id: 'w-a', rawState: 'working', stateStartedAt: 5000, updatedAt: 6000, lastAssistantMessage: '' }),
+      session({ id: 'w-c', rawState: 'working', stateStartedAt: 9000, updatedAt: 9000, lastAssistantMessage: '' })
+    ]
+    const first = reconcileSessions(emptyStore(), base, { now: 9000, seedExistingDoneOnFirstRun: false })
+    // Newest turn start first; identical starts fall back to id ascending.
+    assert.deepEqual(workingIds(buildCards(first.store, base, []).cards), ['w-c', 'w-a', 'w-b'])
+
+    // Three polls in a row where only `updatedAt` (heartbeat) changes must never reshuffle the list.
+    for (const bump of [7000, 15_000, 26_000]) {
+      const polled = base.map((s) => ({ ...s, updatedAt: s.updatedAt + bump }))
+      const rec = reconcileSessions(first.store, polled, { now: 9000 + bump, seedExistingDoneOnFirstRun: true })
+      assert.deepEqual(workingIds(buildCards(rec.store, polled, []).cards), ['w-c', 'w-a', 'w-b'])
+    }
+  })
+
+  test('working cards sort by stateStartedAt descending and fall back to updatedAt when it is missing', () => {
+    const sessions = [
+      session({ id: 'w-old', rawState: 'working', stateStartedAt: 1000, updatedAt: 12_000, lastAssistantMessage: '' }),
+      session({ id: 'w-new', rawState: 'working', stateStartedAt: 8000, updatedAt: 8000, lastAssistantMessage: '' }),
+      session({ id: 'w-mid', rawState: 'working', stateStartedAt: 4000, updatedAt: 11_000, lastAssistantMessage: '' }),
+      // No stateStartedAt at all: falls back to updatedAt (9000) instead of jumping to the top.
+      session({ id: 'w-null', rawState: 'working', stateStartedAt: undefined, updatedAt: 9000, lastAssistantMessage: '' })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 12_000, seedExistingDoneOnFirstRun: false })
+    const { cards } = buildCards(rec.store, sessions, [])
+    assert.deepEqual(workingIds(cards), ['w-null', 'w-new', 'w-mid', 'w-old'])
+    assert.equal(cards.find((c) => c.id === 'w-new')!.stateStartedAt, 8000)
+    assert.equal(cards.find((c) => c.id === 'w-null')!.stateStartedAt, null)
+  })
+
+  test('identical working keys break ties by id ascending, never by engine order', () => {
+    const sessions = [
+      session({ id: 'w-3', rawState: 'working', stateStartedAt: 5000, updatedAt: 6000, lastAssistantMessage: '' }),
+      session({ id: 'w-1', rawState: 'working', stateStartedAt: 5000, updatedAt: 6000, lastAssistantMessage: '' }),
+      session({ id: 'w-2', rawState: 'working', stateStartedAt: 5000, updatedAt: 6000, lastAssistantMessage: '' })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 6000, seedExistingDoneOnFirstRun: false })
+    assert.deepEqual(workingIds(buildCards(rec.store, sessions, []).cards), ['w-1', 'w-2', 'w-3'])
+
+    // Both stateStartedAt missing and the same updatedAt: still deterministic by id.
+    const nullSessions = sessions.map((s) => ({ ...s, stateStartedAt: undefined }))
+    const rec2 = reconcileSessions(emptyStore(), nullSessions, { now: 6000, seedExistingDoneOnFirstRun: false })
+    assert.deepEqual(workingIds(buildCards(rec2.store, nullSessions, []).cards), ['w-1', 'w-2', 'w-3'])
+
+    // Shuffled input order yields the same output order.
+    const shuffled = [sessions[2], sessions[0], sessions[1]]
+    assert.deepEqual(workingIds(buildCards(rec.store, shuffled, []).cards), ['w-1', 'w-2', 'w-3'])
+  })
+
+  test('buckets always render review -> working -> done regardless of timestamps', () => {
+    const sessions = [
+      session({ id: 'a-done', rawState: 'done', stateStartedAt: null, updatedAt: 9_000_000, lastAssistantMessage: '' }),
+      session({ id: 'b-working', rawState: 'working', stateStartedAt: 5000, updatedAt: 5000, lastAssistantMessage: '' }),
+      session({ id: 'c-review', rawState: 'done', stateStartedAt: null, updatedAt: 1000, lastAssistantMessage: '待审查回复' })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 9_000_000, seedExistingDoneOnFirstRun: false })
+    // `c-review` lands in review, `a-done` is seeded as done (bootstrap) and `b-working` keeps running.
+    const { cards } = buildCards(rec.store, sessions, [])
+    assert.deepEqual(
+      cards.map((c) => c.bucket),
+      ['review', 'working', 'done']
+    )
+  })
+})
+
+describe('review block stability', () => {
+  test('reviewSinceAt and review order stay put when only updatedAt heartbeat moves', () => {
+    const firstDone = session({
+      id: 'r-a',
+      rawState: 'done',
+      stateStartedAt: null,
+      updatedAt: 2000,
+      lastAssistantMessage: '第一份回复已经写好。'
+    })
+    const secondDone = session({
+      id: 'r-b',
+      rawState: 'done',
+      stateStartedAt: null,
+      updatedAt: 3000,
+      lastAssistantMessage: '第二份回复已经写好。'
+    })
+    const step1 = reconcileSessions(emptyStore(), [firstDone, secondDone], { now: 3000, seedExistingDoneOnFirstRun: false })
+    const firstCards = buildCards(step1.store, [firstDone, secondDone], []).cards
+    assert.deepEqual(firstCards.map((c) => c.id), ['r-b', 'r-a'])
+    const reviewSince = firstCards.map((c) => c.reviewSinceAt)
+    assert.deepEqual(reviewSince, [3000, 2000])
+
+    // Heartbeat bumps only: neither the reviewSinceAt-based label nor the order may change.
+    for (const bump of [15_000, 45_000]) {
+      const polled = [firstDone, secondDone].map((s) => ({ ...s, updatedAt: s.updatedAt + bump }))
+      const rec = reconcileSessions(step1.store, polled, { now: 3000 + bump, seedExistingDoneOnFirstRun: true })
+      const cards = buildCards(rec.store, polled, []).cards
+      assert.deepEqual(cards.map((c) => c.id), ['r-b', 'r-a'])
+      assert.deepEqual(cards.map((c) => c.reviewSinceAt), reviewSince)
+      // Every review card carries a non-null reviewSinceAt, so the panel never falls back to the heartbeat.
+      assert.ok(cards.every((c) => c.reviewSinceAt !== null))
+    }
   })
 })

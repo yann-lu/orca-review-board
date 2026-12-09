@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
-import type { FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import type { BotChatTitleEntry, FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -13,20 +13,28 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   focusedBots: { botName: string; sessionId: string }[]
   focusedTabs: string[]
   focusedTabOptions: (FocusNativeChatOptions | undefined)[]
+  botTitleCalls: string[]
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
   const focusedBots: { botName: string; sessionId: string }[] = []
   const focusedTabs: string[] = []
   const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
+  const botTitleCalls: string[] = []
   return {
     sentReplies,
     focused,
     focusedBots,
     focusedTabs,
     focusedTabOptions,
+    botTitleCalls,
     async listSessions() {
       return [...sessionsRef.list]
+    },
+    async listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>> {
+      // The adapter contract: real titles are resolved inside the CLI adapter, so the worker never calls this.
+      botTitleCalls.push(botName)
+      return new Map()
     },
     async focusSession(s) {
       focused.push(s.id)
@@ -132,6 +140,31 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(reopenRes.ok, true)
   assert.equal(reopenRes.snapshot?.counts.review, 1)
 
+  // Complete again, then 彻底关闭 -> archived count rises and the card stays in done.
+  await worker.request('card.complete', { id: 's1' })
+  const archiveRes = await worker.request('card.archive', { id: 's1' })
+  assert.equal(archiveRes.ok, true)
+  assert.equal(archiveRes.message, '已彻底关闭')
+  assert.equal(archiveRes.snapshot?.counts.archived, 1)
+  const archivedCard = archiveRes.snapshot?.cards.find((c) => c.id === 's1')
+  assert.equal(archivedCard?.bucket, 'done')
+  assert.equal(archivedCard?.archived, true)
+  // Polling again with the same reply must keep the archive marker (no bounce back to review).
+  const afterPoll = await worker.request('board.get', { refresh: true })
+  assert.equal(afterPoll.cards.find((c) => c.id === 's1')?.archived, true)
+  assert.equal(afterPoll.counts.review, 0)
+
+  const unarchiveRes = await worker.request('card.unarchive', { id: 's1' })
+  assert.equal(unarchiveRes.ok, true)
+  assert.equal(unarchiveRes.message, '已恢复到最近完成')
+  assert.equal(unarchiveRes.snapshot?.counts.archived, 0)
+  assert.equal(unarchiveRes.snapshot?.cards.find((c) => c.id === 's1')?.archived, false)
+
+  // Unknown ids report the standard closed-session message.
+  const missing = await worker.request('card.archive', { id: 'nope' })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.message, '该对话已关闭或不存在')
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -202,13 +235,50 @@ test('card.open routes bot sessions directly through native focusBotChat without
   workerModule.__setCliAdapterForTests(cli)
 
   const worker = await mountWorker(workerModule, { host: mockHost() })
-  await worker.request('board.get', { refresh: true })
+  const snap = await worker.request('board.get', { refresh: true })
+  // No real chat title available -> the Bot name is kept (never blanked).
+  assert.equal(snap.cards[0].title, '总控助手')
   const res = await worker.request('card.open', { id: 'bot-101' })
 
   assert.equal(res.ok, true)
   assert.equal(res.message, undefined)
   assert.deepEqual(cli.focusedBots, [{ botName: '总控助手', sessionId: 'bot-101' }])
   assert.deepEqual(cli.focusedTabs, [])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('Bot chat cards use the real conversation title resolved by the CLI adapter, keeping the Bot name as workspace', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'd00112ae-7763-4d3f-afd5-43e1da0f4c63',
+        kind: 'chat',
+        agent: 'cursor',
+        rawState: 'done',
+        worktreeId: 'folder:bot-home',
+        workspace: '个人杂项助手',
+        repo: 'Bots',
+        paneKey: 'structured-agent-session-d00112ae-7763-4d3f-afd5-43e1da0f4c63:a2ce6f99',
+        // `orca agent list` reports the Bot's own name; the adapter has already replaced it with the real chat title.
+        title: 'ecms报表联动crs的改动',
+        botName: '个人杂项助手',
+        lastAssistantMessage: '报表联动已经改完，等你验收。',
+        updatedAt: 6000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const snap = await worker.request('board.get', { refresh: true })
+  const card = snap.cards.find((c) => c.id === 'd00112ae-7763-4d3f-afd5-43e1da0f4c63')
+
+  assert.equal(card?.title, 'ecms报表联动crs的改动')
+  assert.equal(card?.workspace, '个人杂项助手')
+  // Titles come from the adapter's `listSessions`, so the worker itself never runs a second CLI pass.
+  assert.deepEqual(cli.botTitleCalls, [])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
