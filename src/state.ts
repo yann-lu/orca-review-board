@@ -2,11 +2,35 @@
 // working (进行中, including coordinators still waiting on live child workers/subagents)
 // -> review (待我审查, persistent intermediate state only after ALL background work finishes)
 // -> done (已完成, explicit manual sign-off).
+//
+// Every record also keeps a bounded display snapshot (title, workspace, reply preview, ...) so a card
+// still renders after Orca stops listing the session (chat window closed / workspace gone). The full
+// conversation transcript is never stored: only the fields the card itself draws.
 import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+
+/** Fields a card needs that only a live session can supply; persisted so the card survives the session. */
+export interface SessionDisplaySnapshot {
+  kind: LiveSession['kind']
+  agent: string
+  worktreeId: string
+  workspace: string
+  repo: string
+  paneKey: string
+  title: string
+  /** `compactReply` of the last assistant message (bounded), never the full transcript. */
+  replyPreview: string
+  updatedAt: number
+  stateStartedAt: number | null
+  botName?: string
+  activityTitle?: string
+  isBotHomeChat?: boolean
+}
 
 export interface StoredSessionRecord {
   id: string
   bucket: ReviewBucket
+  /** Display snapshot refreshed on every reconcile; absent on records written by versions before 0.2.5. */
+  snapshot?: SessionDisplaySnapshot
   lastRawState: RawAgentState
   lastUpdatedAt: number
   lastReplyHash: string
@@ -42,7 +66,8 @@ export interface PersistedReviewStore {
   records: Record<string, StoredSessionRecord>
 }
 
-const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
+/** Offline records are kept this long after their session was last listed, then pruned (existing policy). */
+export const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 const QUICK_REPLY_GRACE_MS = 20_000
 const CHILD_HANDOFF_GRACE_MS = 45_000
 const COLD_AGENT_REPLY_WINDOW_MS = 3 * 60 * 1000
@@ -53,15 +78,123 @@ export function emptyStore(): PersistedReviewStore {
   return { version: 1, bootstrapped: false, delegationMigrationV3: true, records: {} }
 }
 
+/** Builds the bounded display snapshot a card needs from a live session (never the full transcript). */
+export function snapshotFromSession(s: LiveSession): SessionDisplaySnapshot {
+  const snapshot: SessionDisplaySnapshot = {
+    kind: s.kind,
+    agent: s.agent,
+    worktreeId: s.worktreeId,
+    workspace: s.workspace,
+    repo: s.repo,
+    paneKey: s.paneKey,
+    title: s.title,
+    replyPreview: compactReply(s.lastAssistantMessage),
+    updatedAt: s.updatedAt,
+    stateStartedAt: s.stateStartedAt && s.stateStartedAt > 0 ? s.stateStartedAt : null
+  }
+  if (s.botName) snapshot.botName = s.botName
+  if (s.activityTitle) snapshot.activityTitle = s.activityTitle
+  if (s.isBotHomeChat) snapshot.isBotHomeChat = true
+  return snapshot
+}
+
+/**
+ * Validates a persisted snapshot (old stores and hand-edited storage can hold anything).
+ * Returns null when the record could not produce a readable card at all.
+ */
+function readSnapshot(raw: unknown): SessionDisplaySnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '')
+  const time = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  const workspace = text(r.workspace)
+  const title = text(r.title)
+  if (!workspace && !title) return null
+  const snapshot: SessionDisplaySnapshot = {
+    kind: r.kind === 'terminal' ? 'terminal' : 'chat',
+    agent: text(r.agent),
+    worktreeId: text(r.worktreeId),
+    workspace,
+    repo: text(r.repo),
+    paneKey: text(r.paneKey),
+    title,
+    replyPreview: text(r.replyPreview),
+    updatedAt: time(r.updatedAt),
+    stateStartedAt: time(r.stateStartedAt) > 0 ? time(r.stateStartedAt) : null
+  }
+  if (text(r.botName)) snapshot.botName = text(r.botName)
+  if (text(r.activityTitle)) snapshot.activityTitle = text(r.activityTitle)
+  if (r.isBotHomeChat === true) snapshot.isBotHomeChat = true
+  return snapshot
+}
+
+/**
+ * Repairs one persisted record just enough to keep every later read total: a malformed entry is
+ * dropped instead of crashing reconcile, and a malformed snapshot is dropped instead of
+ * pretending a card can be drawn from it.
+ */
+function normalizeRecord(key: string, raw: unknown): StoredSessionRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const { snapshot: rawSnapshot, ...rest } = raw as Record<string, unknown>
+  // The store is keyed by session id; the key stays authoritative if a hand-edited record disagrees.
+  const id = key || (typeof rest.id === 'string' ? rest.id.trim() : '')
+  if (!id) return null
+  const bucket: ReviewBucket =
+    rest.bucket === 'review' || rest.bucket === 'working' || rest.bucket === 'done' ? rest.bucket : 'done'
+  const lastSeenAt = typeof rest.lastSeenAt === 'number' && Number.isFinite(rest.lastSeenAt) ? rest.lastSeenAt : 0
+  const snapshot = readSnapshot(rawSnapshot)
+  return {
+    ...(rest as unknown as StoredSessionRecord),
+    id,
+    bucket,
+    lastSeenAt,
+    ...(snapshot ? { snapshot } : {})
+  }
+}
+
+/**
+ * Session-shaped view of a persisted record, so card actions that only need identity/placement
+ * (open workspace, focus chat tab) keep working after Orca stops listing the session.
+ * Returns null for `working` records (a session that vanished mid-run must not look live) and for
+ * records written before display snapshots existed (their title/workspace was never stored).
+ */
+export function storedSessionFor(store: PersistedReviewStore, sessionId: string): LiveSession | null {
+  const rec = store.records[sessionId]
+  if (!rec || rec.bucket === 'working') return null
+  const snap = readSnapshot(rec.snapshot)
+  if (!snap) return null
+  return {
+    id: rec.id,
+    kind: snap.kind,
+    agent: snap.agent,
+    rawState: 'done',
+    worktreeId: snap.worktreeId,
+    workspace: snap.workspace || '未分组工作区',
+    repo: snap.repo,
+    paneKey: snap.paneKey,
+    title: snap.title || snap.workspace || '未命名对话',
+    lastAssistantMessage: '',
+    updatedAt: snap.updatedAt,
+    ...(snap.botName ? { botName: snap.botName } : {}),
+    ...(snap.activityTitle ? { activityTitle: snap.activityTitle } : {}),
+    ...(snap.isBotHomeChat ? { isBotHomeChat: true } : {})
+  }
+}
+
 export function normalizeStore(raw: unknown): PersistedReviewStore {
   if (!raw || typeof raw !== 'object') return emptyStore()
   const v = raw as Partial<PersistedReviewStore>
   if (v.version !== 1 || !v.records || typeof v.records !== 'object') return emptyStore()
+  const records: Record<string, StoredSessionRecord> = {}
+  for (const [id, rec] of Object.entries(v.records as Record<string, unknown>)) {
+    const normalized = normalizeRecord(id, rec)
+    if (normalized) records[id] = normalized
+  }
   return {
     version: 1,
     bootstrapped: Boolean(v.bootstrapped),
     ...(v.delegationMigrationV3 ? { delegationMigrationV3: true } : {}),
-    records: { ...v.records }
+    records
   }
 }
 
@@ -403,7 +536,7 @@ export function reconcileSessions(
         lastSeenAt: options.now
       }
       if (enteredReview && !isFirstRun) newlyInReview.push(s)
-      nextRecords[s.id] = record
+      nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
       continue
     }
 
@@ -431,7 +564,7 @@ export function reconcileSessions(
         ...promptMeta,
         lastSeenAt: options.now
       }
-      nextRecords[s.id] = record
+      nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
       continue
     }
 
@@ -461,7 +594,7 @@ export function reconcileSessions(
         ...(keepArchived ? { archivedAt: old?.archivedAt ?? null } : {}),
         lastSeenAt: options.now
       }
-      nextRecords[s.id] = record
+      nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
       continue
     }
 
@@ -654,7 +787,7 @@ export function reconcileSessions(
       }
     }
 
-    nextRecords[s.id] = record
+    nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
   }
 
   for (const [id, rec] of Object.entries(prev.records)) {
@@ -686,6 +819,7 @@ export function markCardDone(
   const nextRecord: StoredSessionRecord = {
     id: session.id,
     bucket: 'done',
+    snapshot: snapshotFromSession(session),
     lastRawState: session.rawState,
     lastUpdatedAt: session.updatedAt,
     lastReplyHash: replyHash,
@@ -709,6 +843,40 @@ export function markCardDone(
   }
 }
 
+/**
+ * Confirms a card whose session Orca no longer lists (chat window closed). Uses the persisted
+ * record as the turn fingerprint, so a session that reappears with the same reply stays `done`
+ * instead of bouncing back into `review`.
+ */
+export function markStoredCardDone(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[sessionId]
+  if (!existing) return prev
+  return {
+    ...prev,
+    bootstrapped: true,
+    records: {
+      ...prev.records,
+      [sessionId]: {
+        ...existing,
+        bucket: 'done',
+        lastRawState: 'done',
+        completedAt: now,
+        completedTurnAt: existing.lastUpdatedAt,
+        completedReplyHash: existing.lastReplyHash,
+        ...clearPendingFields(),
+        pendingHumanTurn: false,
+        manualReopenAt: null,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
 export function reopenCardToReview(
   prevInput: PersistedReviewStore,
   session: LiveSession,
@@ -720,6 +888,7 @@ export function reopenCardToReview(
   const nextRecord: StoredSessionRecord = {
     id: session.id,
     bucket: 'review',
+    snapshot: snapshotFromSession(session),
     lastRawState: session.rawState,
     lastUpdatedAt: session.updatedAt,
     lastReplyHash: replyHash,
@@ -745,25 +914,66 @@ export function reopenCardToReview(
 }
 
 /**
- * Permanently closes (archives) a completed card: it disappears from「最近完成」but stays recoverable from
- * the「已关闭 N 条」list. Never touches `completedTurnAt` / `completedReplyHash` so the next reconcile
- * does not mistake archiving for a new reply and bounce the card back into `review`.
+ * Moves a completed card whose session Orca no longer lists back into「待我审查」.
+ * The record keeps its own last reply as the completion fingerprint, so returning to `review`
+ * never looks like a new reply and never re-fires a duplicate "new reply" notification.
  */
-export function archiveCard(
+export function reopenStoredCardToReview(
   prevInput: PersistedReviewStore,
-  session: LiveSession,
+  sessionId: string,
   now: number
 ): PersistedReviewStore {
   const prev = normalizeStore(prevInput)
-  const existing = prev.records[session.id]
+  const existing = prev.records[sessionId]
   if (!existing) return prev
   return {
     ...prev,
     bootstrapped: true,
     records: {
       ...prev.records,
-      [session.id]: {
+      [sessionId]: {
         ...existing,
+        bucket: 'review',
+        lastRawState: 'done',
+        reviewSinceAt: now,
+        completedAt: null,
+        completedTurnAt: null,
+        completedReplyHash: null,
+        ...clearPendingFields(),
+        lastHumanPromptAt: now,
+        pendingHumanTurn: true,
+        manualReopenAt: now,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+/**
+ * Permanently closes (archives) a completed card: it disappears from「最近完成」but stays recoverable from
+ * the「已关闭 N 条」list. Never touches `completedTurnAt` / `completedReplyHash` so the next reconcile
+ * does not mistake archiving for a new reply and bounce the card back into `review`.
+ *
+ * Accepts the live session (refreshing the display snapshot on the way) or just the session id, so a
+ * card whose chat window was already closed can still be archived.
+ */
+export function archiveCard(
+  prevInput: PersistedReviewStore,
+  session: LiveSession | string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const id = typeof session === 'string' ? session : session.id
+  const existing = prev.records[id]
+  if (!existing) return prev
+  return {
+    ...prev,
+    bootstrapped: true,
+    records: {
+      ...prev.records,
+      [id]: {
+        ...existing,
+        ...(typeof session === 'string' ? {} : { snapshot: snapshotFromSession(session) }),
         bucket: 'done',
         completedAt: existing.completedAt ?? now,
         archivedAt: now,
@@ -812,6 +1022,7 @@ export function markCardWorking(
   const nextRecord: StoredSessionRecord = {
     id: originalSession.id,
     bucket: 'working',
+    snapshot: snapshotFromSession(originalSession),
     lastRawState: 'working',
     lastUpdatedAt: now,
     lastReplyHash: baseReplyHash,
@@ -887,6 +1098,13 @@ export function buildCards(
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
 
+  const recordWorkspace = (name: string, repo: string, bucket: ReviewBucket): void => {
+    const ws = wsMap.get(name) ?? { name, repo, reviewCount: 0, workingCount: 0 }
+    if (bucket === 'review') ws.reviewCount += 1
+    if (bucket === 'working') ws.workingCount += 1
+    wsMap.set(name, ws)
+  }
+
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
     const rec = store.records[s.id]
@@ -924,16 +1142,49 @@ export function buildCards(
       archived: Boolean(rec?.archivedAt),
       archivedAt: rec?.archivedAt ?? null
     })
+    recordWorkspace(s.workspace, s.repo, bucket)
+  }
 
-    const ws = wsMap.get(s.workspace) ?? {
-      name: s.workspace,
-      repo: s.repo,
-      reviewCount: 0,
-      workingCount: 0
-    }
-    if (bucket === 'review') ws.reviewCount += 1
-    if (bucket === 'working') ws.workingCount += 1
-    wsMap.set(s.workspace, ws)
+  // Cards whose session Orca no longer lists (chat window closed, workspace gone). Live data always wins:
+  // an id present in `sessions` above is skipped here, so a card is never drawn twice.
+  const liveIds = new Set<string>()
+  for (const s of sessions) {
+    liveIds.add(s.id)
+    liveIds.add(s.id.toLowerCase())
+  }
+  for (const rec of Object.values(store.records)) {
+    if (liveIds.has(rec.id) || liveIds.has(rec.id.toLowerCase())) continue
+    // A `working` record whose session vanished must not pose as a live run: nothing is running.
+    if (rec.bucket === 'working') continue
+    // Records written before 0.2.5 kept no display snapshot; there is no title/workspace to draw from.
+    const snap = readSnapshot(rec.snapshot)
+    if (!snap) continue
+    const workspace = snap.workspace || '未分组工作区'
+    if (isWorkspaceHidden(workspace, hiddenWorkspaces)) continue
+    cards.push({
+      id: rec.id,
+      kind: snap.kind,
+      agent: snap.agent,
+      rawState: rec.lastRawState,
+      bucket: rec.bucket,
+      needsDecision: rec.lastRawState === 'blocked' || rec.lastRawState === 'waiting',
+      activeChildCount: 0,
+      waitingForChildren: false,
+      worktreeId: snap.worktreeId,
+      workspace,
+      repo: snap.repo,
+      paneKey: snap.paneKey,
+      title: snap.title || workspace || '未命名对话',
+      replyPreview: snap.replyPreview,
+      updatedAt: snap.updatedAt || rec.lastUpdatedAt || 0,
+      stateStartedAt: snap.stateStartedAt,
+      reviewSinceAt: rec.reviewSinceAt ?? null,
+      completedAt: rec.completedAt ?? null,
+      botHome: Boolean(snap.isBotHomeChat),
+      archived: Boolean(rec.archivedAt),
+      archivedAt: rec.archivedAt ?? null
+    })
+    recordWorkspace(workspace, snap.repo, rec.bucket)
   }
 
   cards.sort(compareCards)

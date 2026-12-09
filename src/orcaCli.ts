@@ -23,6 +23,11 @@ export interface OrcaCliAdapter {
   listSessions(): Promise<LiveSession[]>
   /** Real per-chat titles of a Bot (`orca agent list` only reports the Bot's own name as `title`). */
   listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>>
+  /**
+   * Every chat of every reachable Bot, closed ones included, keyed by bare session id.
+   * Used only once per worker start to backfill cards whose records predate display snapshots.
+   */
+  listBotChatHistory(): Promise<Map<string, BotChatHistoryEntry>>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -125,6 +130,20 @@ export type RawBotChatRow = {
   title?: string | null
   home?: boolean | null
   closed?: boolean | null
+  lastActivityAt?: number | null
+  lastAsked?: string | null
+  lastSaid?: string | null
+}
+
+/** One chat a Bot still remembers (closed ones included), used to backfill cards for vanished sessions. */
+export interface BotChatHistoryEntry {
+  botName: string
+  agent: string
+  title: string
+  home: boolean
+  lastActivityAt: number
+  lastSaid: string
+  lastAsked: string
 }
 
 /**
@@ -1150,6 +1169,40 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
   const botChatTitleCache = new Map<string, { at: number; map: Map<string, BotChatTitleEntry> }>()
 
+  async function listBotChatHistory(): Promise<Map<string, BotChatHistoryEntry>> {
+    const botsRes = await runOrcaJson(['bot', 'list', '--json'], 15000, tmpdir())
+    const bots = botsRes.ok
+      ? (((botsRes.result as { bots?: { name?: string | null; agent?: string | null }[] } | null)?.bots) ?? [])
+      : []
+    const history = new Map<string, BotChatHistoryEntry>()
+    await Promise.all(
+      bots.map(async (bot) => {
+        const name = (bot.name || '').trim()
+        if (!name) return
+        const res = await runOrcaJson(['bot', 'chats', '--bot', name, '--all', '--json'], 15000, tmpdir())
+        if (!res.ok) return
+        const rows = (((res.result as { chats?: RawBotChatRow[] } | null)?.chats) ?? []) as RawBotChatRow[]
+        for (const row of rows) {
+          const sid = bareSessionId(row.id)
+          if (!sid || history.has(sid)) continue
+          const rawTitle = (row.title || '').trim()
+          history.set(sid, {
+            botName: name,
+            agent: (bot.agent || '').trim() || 'agent',
+            title: rawTitle,
+            // Older Home Chats come back with `home: false` and a literal `Home` title; both are home.
+            home: row.home === true || /^home$/i.test(rawTitle),
+            lastActivityAt:
+              typeof row.lastActivityAt === 'number' && Number.isFinite(row.lastActivityAt) ? row.lastActivityAt : 0,
+            lastSaid: (row.lastSaid || '').trim(),
+            lastAsked: (row.lastAsked || '').trim()
+          })
+        }
+      })
+    )
+    return history
+  }
+
   async function listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>> {
     const bot = (botName || '').trim()
     if (!bot) return new Map()
@@ -1379,6 +1432,8 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     },
 
     listBotChatTitles,
+
+    listBotChatHistory,
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
       const bot = botName.trim()

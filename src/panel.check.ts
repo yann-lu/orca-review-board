@@ -159,6 +159,87 @@ export default defineCheck({
         })
     }
   },
+  recent_completed_closed_chat: {
+    // Cards whose conversation windows were already closed: the worker now draws them from its
+    // persisted snapshot, so 待我审查/最近完成/已关闭 all keep rendering after the session disappears.
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          cards: [
+            {
+              id: 's-offline-review',
+              kind: 'chat',
+              agent: 'codex',
+              rawState: 'done',
+              bucket: 'review',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-2',
+              workspace: '后端接口服务',
+              repo: 'acme-platform',
+              paneKey: 'p-offline-review',
+              title: '已关闭窗口后移回待审的对话',
+              replyPreview: '离线记录仍可确认完成或继续查看。',
+              updatedAt: now - 40 * 60 * 1000,
+              stateStartedAt: null,
+              reviewSinceAt: now - 30 * 60 * 1000,
+              completedAt: null,
+              botHome: false,
+              archived: false,
+              archivedAt: null
+            },
+            {
+              id: 's-offline-done',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'done',
+              bucket: 'done',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-3',
+              workspace: '运维脚本',
+              repo: 'infra-ops',
+              paneKey: 'p-offline-done',
+              title: '关闭窗口后仍保留的已完成对话',
+              replyPreview: '对话窗口已关，卡片仍显示在最近完成。',
+              updatedAt: now - 3 * 60 * 60 * 1000,
+              stateStartedAt: null,
+              reviewSinceAt: null,
+              completedAt: now - 2 * 60 * 60 * 1000,
+              botHome: false,
+              archived: false,
+              archivedAt: null
+            },
+            {
+              id: 's-offline-archived',
+              kind: 'chat',
+              agent: 'cursor',
+              rawState: 'done',
+              bucket: 'done',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              worktreeId: 'wt-3',
+              workspace: '运维脚本',
+              repo: 'infra-ops',
+              paneKey: 'p-offline-archived',
+              title: '已彻底关闭的离线完成项',
+              replyPreview: '彻底关闭后仍能从已关闭列表恢复。',
+              updatedAt: now - 5 * 60 * 60 * 1000,
+              stateStartedAt: null,
+              reviewSinceAt: null,
+              completedAt: now - 4 * 60 * 60 * 1000,
+              botHome: false,
+              archived: true,
+              archivedAt: now - 3 * 60 * 60 * 1000
+            }
+          ],
+          counts: { review: 1, working: 0, done: 2, archived: 1 }
+        })
+    }
+  },
   recent_completed: {
     requests: {
       'board.get': () =>

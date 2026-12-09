@@ -1,6 +1,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
-import type { BotChatTitleEntry, FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import type { BotChatHistoryEntry, BotChatTitleEntry, FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
+import { hashText } from './state'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -14,6 +15,8 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   focusedTabs: string[]
   focusedTabOptions: (FocusNativeChatOptions | undefined)[]
   botTitleCalls: string[]
+  botHistory: Map<string, BotChatHistoryEntry>
+  botHistoryCalls: number
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
@@ -21,13 +24,25 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   const focusedTabs: string[] = []
   const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
   const botTitleCalls: string[] = []
-  return {
+  const botHistory = new Map<string, BotChatHistoryEntry>()
+  const mock: OrcaCliAdapter & {
+    sentReplies: typeof sentReplies
+    focused: typeof focused
+    focusedBots: typeof focusedBots
+    focusedTabs: typeof focusedTabs
+    focusedTabOptions: typeof focusedTabOptions
+    botTitleCalls: typeof botTitleCalls
+    botHistory: typeof botHistory
+    botHistoryCalls: number
+  } = {
     sentReplies,
     focused,
     focusedBots,
     focusedTabs,
     focusedTabOptions,
     botTitleCalls,
+    botHistory,
+    botHistoryCalls: 0,
     async listSessions() {
       return [...sessionsRef.list]
     },
@@ -35,6 +50,10 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
       // The adapter contract: real titles are resolved inside the CLI adapter, so the worker never calls this.
       botTitleCalls.push(botName)
       return new Map()
+    },
+    async listBotChatHistory(): Promise<Map<string, BotChatHistoryEntry>> {
+      mock.botHistoryCalls += 1
+      return new Map(botHistory)
     },
     async focusSession(s) {
       focused.push(s.id)
@@ -58,6 +77,7 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
       return { ok: true, text: hit?.lastAssistantMessage || '' }
     }
   }
+  return mock
 }
 
 test('worker transitions working -> review, supports complete/reopen/reply, and opens folder workspace natively', async () => {
@@ -165,6 +185,284 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(missing.ok, false)
   assert.equal(missing.message, '该对话已关闭或不存在')
 
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a confirmed card survives closing the chat window, and offline archive/unarchive/reopen all still work', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 's-gone',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'working',
+        worktreeId: 'wt-ops',
+        workspace: '运维脚本',
+        repo: 'infra-ops',
+        paneKey: 'p-gone',
+        title: '容器镜像构建提速排查',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  await worker.request('board.get', { refresh: true })
+
+  sessionsRef.list = [
+    { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '构建耗时已从 8 分钟降到 90 秒。', updatedAt: 2000 }
+  ]
+  const reviewSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(reviewSnap.counts.review, 1)
+
+  const doneRes = await worker.request('card.complete', { id: 's-gone' })
+  assert.equal(doneRes.ok, true)
+  assert.equal(doneRes.snapshot?.counts.done, 1)
+
+  // Closing the conversation window removes it from `orca agent list`.
+  sessionsRef.list = []
+  const afterClose = await worker.request('board.get', { refresh: true })
+  assert.equal(afterClose.counts.done, 1)
+  const goneCard = afterClose.cards.find((c) => c.id === 's-gone')
+  assert.equal(goneCard?.bucket, 'done')
+  assert.equal(goneCard?.title, '容器镜像构建提速排查')
+  assert.equal(goneCard?.workspace, '运维脚本')
+  assert.equal(goneCard?.replyPreview, '构建耗时已从 8 分钟降到 90 秒。')
+  assert.equal(goneCard?.archived, false)
+
+  // 彻底关闭 / 恢复 work from the persisted snapshot alone.
+  const archiveRes = await worker.request('card.archive', { id: 's-gone' })
+  assert.equal(archiveRes.ok, true)
+  assert.equal(archiveRes.snapshot?.counts.archived, 1)
+  assert.equal(archiveRes.snapshot?.cards.find((c) => c.id === 's-gone')?.archived, true)
+
+  const unarchiveRes = await worker.request('card.unarchive', { id: 's-gone' })
+  assert.equal(unarchiveRes.ok, true)
+  assert.equal(unarchiveRes.snapshot?.counts.archived, 0)
+  assert.equal(unarchiveRes.snapshot?.cards.find((c) => c.id === 's-gone')?.archived, false)
+
+  // 移回待审 keeps the offline card visible in review; confirming it done again completes it offline.
+  const reopenRes = await worker.request('card.reopen', { id: 's-gone' })
+  assert.equal(reopenRes.ok, true)
+  assert.equal(reopenRes.snapshot?.counts.review, 1)
+  const reopenedCard = reopenRes.snapshot?.cards.find((c) => c.id === 's-gone')
+  assert.equal(reopenedCard?.bucket, 'review')
+  assert.equal(reopenedCard?.completedAt, null)
+
+  const completedAgain = await worker.request('card.complete', { id: 's-gone' })
+  assert.equal(completedAgain.ok, true)
+  assert.equal(completedAgain.snapshot?.counts.done, 1)
+  assert.equal(completedAgain.snapshot?.counts.review, 0)
+
+  // Unknown ids keep the standard closed-session message.
+  const missing = await worker.request('card.unarchive', { id: 'nope' })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.message, '该对话已关闭或不存在')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('去查看 on a closed Bot chat reuses the Bot-chat focus path from the persisted snapshot', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-closed',
+        kind: 'chat',
+        agent: 'cursor',
+        rawState: 'working',
+        worktreeId: 'folder:bot-home',
+        workspace: '个人杂项助手',
+        repo: 'Bots',
+        paneKey: 'p-bot-closed',
+        title: '报表联动收尾',
+        botName: '个人杂项助手',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  await worker.request('board.get', { refresh: true })
+  sessionsRef.list = [
+    { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '报表联动已改完。', updatedAt: 2000 }
+  ]
+  await worker.request('board.get', { refresh: true })
+  await worker.request('card.complete', { id: 'bot-closed' })
+
+  sessionsRef.list = []
+  await worker.request('board.get', { refresh: true })
+  const res = await worker.request('card.open', { id: 'bot-closed' })
+  assert.equal(res.ok, true)
+  assert.equal(res.message, undefined)
+  assert.deepEqual(cli.focusedBots, [{ botName: '个人杂项助手', sessionId: 'bot-closed' }])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a legacy store without display snapshots neither resets nor crashes, and a returning live session backfills it', async () => {
+  const now = Date.now()
+  const legacyReply = '旧的回复内容。'
+  const legacyHash = hashText(legacyReply)
+  const legacyRecord = {
+    id: 'legacy-live',
+    bucket: 'done',
+    lastRawState: 'done',
+    lastUpdatedAt: now - 120_000,
+    lastReplyHash: legacyHash,
+    reviewSinceAt: null,
+    completedAt: now - 120_000,
+    completedTurnAt: now - 120_000,
+    completedReplyHash: legacyHash,
+    pendingReplyAt: null,
+    pendingBaseUpdatedAt: null,
+    pendingBaseReplyHash: null,
+    waitingForChildren: false,
+    waitingChildrenBaseUpdatedAt: null,
+    waitingChildrenBaseReplyHash: null,
+    childrenClearedAt: null,
+    lastPromptHash: null,
+    lastHumanPromptAt: null,
+    pendingHumanTurn: false,
+    agentDelegatedPromptHash: null,
+    manualReopenAt: null,
+    lastSeenAt: now - 60_000
+  }
+  const legacyStore = { version: 1, bootstrapped: true, records: { 'legacy-live': legacyRecord } }
+  const sessionsRef: { list: LiveSession[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ storage: { 'review-store-v1': legacyStore } })
+
+  const worker = await mountWorker(workerModule, { host })
+  // Nothing can be drawn for a snapshot-less offline record, yet the store (and its sibling records) survives.
+  const emptySnap = await worker.request('board.get', { refresh: true })
+  assert.equal(emptySnap.error, null)
+  assert.equal(emptySnap.cards.length, 0)
+  const keptStore = host.data().storage['review-store-v1'] as {
+    bootstrapped: boolean
+    records: Record<string, unknown>
+  }
+  assert.equal(keptStore.bootstrapped, true)
+  assert.ok(keptStore.records['legacy-live'])
+
+  // The same session reappears live: reconcile backfills its display snapshot.
+  sessionsRef.list = [
+    {
+      id: 'legacy-live',
+      kind: 'chat',
+      agent: 'claude',
+      rawState: 'done',
+      worktreeId: 'wt-legacy',
+      workspace: '历史工作区',
+      repo: 'legacy-repo',
+      paneKey: 'p-legacy',
+      title: '历史对话',
+      lastAssistantMessage: legacyReply,
+      updatedAt: now - 30_000
+    }
+  ]
+  const liveSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(liveSnap.cards.find((c) => c.id === 'legacy-live')?.title, '历史对话')
+
+  // Closing it again keeps the completed card from the snapshot captured while it was listed.
+  sessionsRef.list = []
+  const offlineSnap = await worker.request('board.get', { refresh: true })
+  const backfilledCard = offlineSnap.cards.find((c) => c.id === 'legacy-live')
+  assert.equal(backfilledCard?.bucket, 'done')
+  assert.equal(backfilledCard?.title, '历史对话')
+  assert.equal(backfilledCard?.workspace, '历史工作区')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('legacy snapshot-less records recover their closed Bot chats from bot history (exact id match only)', async () => {
+  const now = Date.now()
+  const botChat = {
+    id: 'bot-legacy-1',
+    bucket: 'done',
+    lastRawState: 'done',
+    lastUpdatedAt: now - 2 * 60 * 60 * 1000,
+    lastReplyHash: 'x',
+    reviewSinceAt: null,
+    completedAt: now - 2 * 60 * 60 * 1000,
+    completedTurnAt: now - 2 * 60 * 60 * 1000,
+    completedReplyHash: 'x',
+    lastSeenAt: now - 60 * 60 * 1000
+  }
+  const botHome = {
+    ...botChat,
+    id: 'bot-legacy-home',
+    completedAt: now - 3 * 60 * 60 * 1000,
+    lastSeenAt: now - 90 * 60 * 1000
+  }
+  const plain = {
+    ...botChat,
+    id: 'plain-legacy',
+    completedAt: now - 60 * 60 * 1000
+  }
+  const legacyStore = {
+    version: 1,
+    bootstrapped: true,
+    records: { 'bot-legacy-1': botChat, 'bot-legacy-home': botHome, 'plain-legacy': plain }
+  }
+  const sessionsRef: { list: LiveSession[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef)
+  cli.botHistory.set('bot-legacy-1', {
+    botName: '个人杂项助手',
+    agent: 'cursor',
+    title: '报表联动收尾',
+    home: false,
+    lastActivityAt: now - 30 * 60 * 1000,
+    lastSaid: '报表联动已改完，等你验收。',
+    lastAsked: '改一下报表联动'
+  })
+  cli.botHistory.set('bot-legacy-home', {
+    botName: '个人学习助手',
+    agent: 'claude',
+    title: 'Home',
+    home: true,
+    lastActivityAt: now - 4 * 60 * 60 * 1000,
+    lastSaid: '主聊天回复。',
+    lastAsked: '今天学什么'
+  })
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost({ storage: { 'review-store-v1': legacyStore } }) })
+  const snap = await worker.request('board.get', { refresh: true })
+  assert.equal(snap.error, null)
+  // Exactly two recoverable Bot chats render; the unmatched plain chat stays invisible (no title/workspace anywhere).
+  assert.equal(snap.cards.length, 2)
+  const recovered = snap.cards.find((c) => c.id === 'bot-legacy-1')
+  assert.equal(recovered?.bucket, 'done')
+  assert.equal(recovered?.title, '报表联动收尾')
+  assert.equal(recovered?.workspace, '个人杂项助手')
+  assert.equal(recovered?.repo, 'Bots')
+  assert.equal(recovered?.replyPreview, '报表联动已改完，等你验收。')
+  assert.equal(recovered?.botHome, false)
+  const recoveredHome = snap.cards.find((c) => c.id === 'bot-legacy-home')
+  assert.equal(recoveredHome?.title, '主聊天')
+  assert.equal(recoveredHome?.botHome, true)
+  assert.equal(snap.cards.find((c) => c.id === 'plain-legacy'), undefined)
+  // Attempted once per worker start, not on every poll.
+  assert.equal(cli.botHistoryCalls, 1)
+  await worker.request('board.get', { refresh: true })
+  assert.equal(cli.botHistoryCalls, 1)
+
+  // Offline actions and 去查看 keep working on the recovered snapshot.
+  const openRes = await worker.request('card.open', { id: 'bot-legacy-1' })
+  assert.equal(openRes.ok, true)
+  assert.deepEqual(cli.focusedBots, [{ botName: '个人杂项助手', sessionId: 'bot-legacy-1' }])
+  const archiveRes = await worker.request('card.archive', { id: 'bot-legacy-1' })
+  assert.equal(archiveRes.ok, true)
+  assert.equal(archiveRes.snapshot?.cards.find((c) => c.id === 'bot-legacy-1')?.archived, true)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

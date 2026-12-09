@@ -23,9 +23,12 @@ import {
   emptyStore,
   markCardDone,
   markCardWorking,
+  markStoredCardDone,
+  normalizeStore,
   parseHiddenWorkspaces,
   reconcileSessions,
   reopenCardToReview,
+  reopenStoredCardToReview,
   unarchiveCard
 } from './state'
 
@@ -1693,6 +1696,199 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+})
+
+describe('offline persisted cards', () => {
+  test('a confirmed card still renders after its session disappears from the live list', () => {
+    const s = session({ id: 'gone-1', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '报告已写完，请验收。' })
+    const init = reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const done = markCardDone(init.store, s, 3000)
+    const { cards, workspaces, counts } = buildCards(done, [], [])
+
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].id, 'gone-1')
+    assert.equal(cards[0].bucket, 'done')
+    assert.equal(cards[0].title, '登录鉴权中间件重构')
+    assert.equal(cards[0].workspace, '后端接口服务')
+    assert.equal(cards[0].repo, 'acme-platform')
+    assert.equal(cards[0].replyPreview, '报告已写完，请验收。')
+    assert.equal(cards[0].completedAt, 3000)
+    assert.equal(cards[0].updatedAt, 2000)
+    assert.equal(cards[0].botHome, false)
+    assert.equal(cards[0].archived, false)
+    assert.equal(counts.done, 1)
+    assert.equal(counts.review, 0)
+    assert.equal(workspaces.length, 1)
+    assert.equal(workspaces[0].name, '后端接口服务')
+    // The record itself keeps a bounded preview, never the full transcript.
+    assert.equal((done.records['gone-1'].snapshot as { replyPreview: string }).replyPreview, '报告已写完，请验收。')
+  })
+
+  test('offline archive and unarchive keep working without a live session', () => {
+    const s = session({ id: 'arch-gone', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '已完成。' })
+    const done = markCardDone(
+      reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false }).store,
+      s,
+      3000
+    )
+    const archived = archiveCard(done, 'arch-gone', 4000)
+    const archivedCards = buildCards(archived, [], [])
+    assert.equal(archivedCards.counts.archived, 1)
+    assert.equal(archivedCards.cards[0].archived, true)
+    assert.equal(archivedCards.cards[0].archivedAt, 4000)
+
+    const restored = unarchiveCard(archived, 'arch-gone', 5000)
+    const restoredCards = buildCards(restored, [], [])
+    assert.equal(restoredCards.counts.archived, 0)
+    assert.equal(restoredCards.cards[0].archived, false)
+    assert.equal(restoredCards.cards[0].archivedAt, null)
+  })
+
+  test('offline 移回待审 stays visible as a review card and can be completed again offline', () => {
+    const s = session({ id: 'reopen-gone', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '第一版。' })
+    const done = markCardDone(
+      reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false }).store,
+      s,
+      3000
+    )
+    const reopened = reopenStoredCardToReview(done, 'reopen-gone', 4000)
+    const reviewCards = buildCards(reopened, [], [])
+    assert.equal(reviewCards.counts.review, 1)
+    assert.equal(reviewCards.counts.done, 0)
+    assert.equal(reviewCards.cards.length, 1)
+    assert.equal(reviewCards.cards[0].bucket, 'review')
+    assert.equal(reviewCards.cards[0].reviewSinceAt, 4000)
+    assert.equal(reviewCards.cards[0].completedAt, null)
+    // The card fingerprint stays anchored to its existing reply, not to an invented turn.
+    assert.equal(reopened.records['reopen-gone'].completedReplyHash, null)
+    assert.equal(reopened.records['reopen-gone'].lastReplyHash, done.records['reopen-gone'].lastReplyHash)
+
+    const completedAgain = markStoredCardDone(reopened, 'reopen-gone', 5000)
+    const doneCards = buildCards(completedAgain, [], [])
+    assert.equal(doneCards.counts.done, 1)
+    assert.equal(doneCards.counts.review, 0)
+    assert.equal(doneCards.cards[0].bucket, 'done')
+    assert.equal(doneCards.cards[0].completedAt, 5000)
+  })
+
+  test('offline bot home done cards still carry botHome so the panel excludes them', () => {
+    const s = session({
+      id: 'bot-gone',
+      rawState: 'done',
+      updatedAt: 2000,
+      lastAssistantMessage: '主聊天回复。',
+      workspace: '个人杂项助手',
+      repo: 'Bots',
+      title: '主聊天',
+      isBotHomeChat: true
+    })
+    const done = markCardDone(
+      reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false }).store,
+      s,
+      3000
+    )
+    const { cards } = buildCards(done, [], [])
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].botHome, true)
+    assert.equal(cards[0].title, '主聊天')
+  })
+
+  test('hiddenWorkspaces still filter offline persisted cards', () => {
+    const s = session({ id: 'hidden-gone', workspace: '归档项目', rawState: 'done', updatedAt: 2000 })
+    const done = markCardDone(
+      reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false }).store,
+      s,
+      3000
+    )
+    assert.equal(buildCards(done, [], []).cards.length, 1)
+    const hidden = buildCards(done, [], parseHiddenWorkspaces('归档项目，其他'))
+    assert.equal(hidden.cards.length, 0)
+    assert.equal(hidden.counts.done, 0)
+    assert.equal(hidden.workspaces.length, 0)
+  })
+
+  test('a live session always wins over its persisted snapshot and never produces a duplicate card', () => {
+    const s = session({ id: 'both-1', rawState: 'done', updatedAt: 2000, title: '旧标题', lastAssistantMessage: '旧回复' })
+    const done = markCardDone(
+      reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: false }).store,
+      s,
+      3000
+    )
+    const live = { ...s, title: '在线新标题', lastAssistantMessage: '新回复', updatedAt: 9000 }
+    const { cards, counts } = buildCards(done, [live], [])
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].id, 'both-1')
+    assert.equal(cards[0].title, '在线新标题')
+    assert.equal(cards[0].replyPreview, '新回复')
+    assert.equal(cards[0].updatedAt, 9000)
+    assert.equal(counts.done, 1)
+  })
+
+  test('a working record whose session vanished is not rendered as still running', () => {
+    const s = session({ id: 'vanished-working', rawState: 'working', updatedAt: 2000, lastAssistantMessage: '' })
+    const rec = reconcileSessions(emptyStore(), [s], { now: 2000, seedExistingDoneOnFirstRun: true })
+    const { cards, counts } = buildCards(rec.store, [], [])
+    assert.equal(cards.length, 0)
+    assert.equal(counts.working, 0)
+  })
+
+  test('offline done cards sort newest-completed first alongside live cards', () => {
+    const older = session({ id: 'off-older', rawState: 'done', updatedAt: 1000, lastAssistantMessage: '旧' })
+    const newer = session({ id: 'off-newer', rawState: 'done', updatedAt: 4000, lastAssistantMessage: '新' })
+    const liveDone = session({ id: 'live-done', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '活' })
+
+    let store = reconcileSessions(emptyStore(), [older, newer, liveDone], {
+      now: 4000,
+      seedExistingDoneOnFirstRun: false
+    }).store
+    store = markCardDone(store, older, 5000)
+    store = markCardDone(store, newer, 7000)
+    store = markCardDone(store, liveDone, 6000)
+
+    // Only `live-done` is still listed; the other two were persisted offline.
+    const { cards } = buildCards(store, [liveDone], [])
+    assert.deepEqual(cards.map((c) => c.id), ['off-newer', 'live-done', 'off-older'])
+  })
+
+  test('legacy records without display snapshots neither crash nor reset, and live ones are backfilled', () => {
+    const legacyRecord = {
+      id: 'legacy-1',
+      bucket: 'done' as const,
+      lastRawState: 'done' as const,
+      lastUpdatedAt: 1000,
+      lastReplyHash: '4:abcd',
+      reviewSinceAt: null,
+      completedAt: 1000,
+      completedTurnAt: 1000,
+      completedReplyHash: '4:abcd',
+      lastSeenAt: 1000
+    }
+    const legacyStore = { version: 1 as const, bootstrapped: true, records: { 'legacy-1': legacyRecord } }
+
+    // normalizeStore keeps the record (no whole-store reset) and buildCards skips what it cannot draw.
+    const normalized = normalizeStore(legacyStore)
+    assert.equal(normalized.bootstrapped, true)
+    assert.deepEqual(Object.keys(normalized.records), ['legacy-1'])
+    assert.equal(normalized.records['legacy-1'].snapshot, undefined)
+    assert.equal(buildCards(normalized, [], []).cards.length, 0)
+
+    // Reconcile retains it inside the 7-day window without touching it.
+    const reconciled = reconcileSessions(legacyStore, [], { now: 2000, seedExistingDoneOnFirstRun: true })
+    assert.equal(reconciled.store.records['legacy-1'].bucket, 'done')
+    assert.equal(reconciled.store.records['legacy-1'].lastSeenAt, 1000)
+
+    // Once the same session is listed again, reconcile backfills a snapshot and the card is drawable offline.
+    const live = session({ id: 'legacy-1', rawState: 'done', updatedAt: 9000, lastAssistantMessage: '旧回复可见' })
+    const backfilled = reconcileSessions(reconciled.store, [live], { now: 9000, seedExistingDoneOnFirstRun: true })
+    assert.equal(backfilled.store.records['legacy-1'].snapshot?.title, live.title)
+    const offlineAfterBackfill = buildCards(backfilled.store, [], [])
+    assert.equal(offlineAfterBackfill.cards.length, 1)
+    assert.equal(offlineAfterBackfill.cards[0].id, 'legacy-1')
+    // Past the 7-day retention window the offline record is pruned as before.
+    const pruned = reconcileSessions(backfilled.store, [], { now: 9000 + 8 * 24 * 60 * 60 * 1000, seedExistingDoneOnFirstRun: true })
+    assert.equal(pruned.store.records['legacy-1'], undefined)
+    assert.equal(buildCards(pruned.store, [], []).cards.length, 0)
   })
 })
 

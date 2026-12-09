@@ -1,8 +1,9 @@
 // Background worker for local.review-board:
-// - Persists review states in orca.storage (`storage:own`)
+// - Persists review states (plus a bounded display snapshot per session) in orca.storage (`storage:own`)
 // - Reconciles live Orca sessions on agent/workspace events and light background polling
 // - Updates the Orca status bar badge and optionally sends desktop notifications
-// - Answers panel RPC requests for complete, reopen, open workspace, reply detail, and quick reply
+// - Answers panel RPC requests for complete, reopen, open workspace, reply detail, and quick reply,
+//   including cards whose chat window was already closed (actions run from the persisted snapshot)
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   ActionResult,
@@ -11,19 +12,25 @@ import type {
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import { bareSessionId, createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
 import {
   archiveCard,
   buildCards,
+  compactReply,
   isWorkspaceHidden,
   markCardDone,
   markCardWorking,
+  markStoredCardDone,
   normalizeStore,
   parseHiddenWorkspaces,
+  PRUNE_AFTER_MS,
   reconcileSessions,
   reopenCardToReview,
+  reopenStoredCardToReview,
+  storedSessionFor,
   unarchiveCard,
-  type PersistedReviewStore
+  type PersistedReviewStore,
+  type StoredSessionRecord
 } from './state'
 
 const STORE_KEY = 'review-store-v1'
@@ -93,6 +100,68 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function loadStore(): Promise<PersistedReviewStore> {
     return normalizeStore(await orca.storage.get(STORE_KEY))
+  }
+
+  let legacyBackfillAttempted = false
+
+  /**
+   * One-time, bounded backfill for records written by versions before 0.2.5 (no display snapshot).
+   * A closed conversation cannot be looked up by session id, but a Bot's own chat list (`bot list` +
+   * `bot chats --all`) still names every chat it ever had. Exact-id matches persist the display
+   * fields, so those completed Bot chats render again. Non-Bot legacy records stay untouched and are
+   * pruned by the existing 7-day rule; they have no recoverable title/workspace anywhere.
+   */
+  async function backfillLegacyCardSnapshots(
+    store: PersistedReviewStore,
+    now: number
+  ): Promise<PersistedReviewStore> {
+    if (legacyBackfillAttempted) return store
+    const candidates = Object.values(store.records).filter(
+      (rec) => !rec.snapshot && rec.bucket !== 'working' && now - rec.lastSeenAt <= PRUNE_AFTER_MS
+    )
+    legacyBackfillAttempted = true
+    if (candidates.length === 0) return store
+    try {
+      const history = await cli.listBotChatHistory()
+      const records: Record<string, StoredSessionRecord> = { ...store.records }
+      let restored = 0
+      for (const rec of candidates) {
+        const hit = history.get(bareSessionId(rec.id))
+        if (!hit) continue
+        const title = hit.home ? '主聊天' : hit.title || hit.botName
+        records[rec.id] = {
+          ...rec,
+          snapshot: {
+            kind: 'chat',
+            agent: hit.agent,
+            worktreeId: '',
+            workspace: hit.botName,
+            repo: 'Bots',
+            paneKey: '',
+            title,
+            replyPreview: compactReply(hit.lastSaid || hit.lastAsked),
+            updatedAt: hit.lastActivityAt || rec.lastUpdatedAt || now,
+            stateStartedAt: null,
+            botName: hit.botName,
+            ...(hit.home ? { isBotHomeChat: true } : {})
+          }
+        }
+        restored += 1
+      }
+      if (restored === 0) {
+        orca.log(
+          `legacy card backfill: ${candidates.length} snapshot-less record(s), none belongs to a reachable Bot chat`
+        )
+        return store
+      }
+      const nextStore: PersistedReviewStore = { ...store, records }
+      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      orca.log(`legacy card backfill: restored ${restored} closed Bot chat card(s) from bot history`)
+      return nextStore
+    } catch (err) {
+      orca.log(`legacy card backfill skipped: ${(err as Error).message}`)
+      return store
+    }
   }
 
   async function readFocusedWorkspace(): Promise<string | null> {
@@ -180,15 +249,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`listSessions failed: ${lastError}`)
     }
 
-    const prevStore = await loadStore()
+    const now = Date.now()
+    let prevStore = await loadStore()
+    prevStore = await backfillLegacyCardSnapshots(prevStore, now)
     if (fetchFailed) {
-      // Do not reconcile, mutate storage, or bump refreshedAt when CLI listing fails.
+      // Do not reconcile or bump refreshedAt when CLI listing fails; a legacy snapshot backfill may
+      // still have landed above, so the board can keep showing what was already persisted.
       const snapshot = await buildSnapshot(prevStore)
       if (push) orca.panels.post('board.changed', snapshot)
       return snapshot
     }
 
-    const now = Date.now()
     const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
       now,
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
@@ -266,12 +337,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.complete', ({ id }): Promise<ActionResult> =>
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
+      const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
-      if (session.rawState === 'blocked' || session.rawState === 'waiting') {
+      if (session) {
+        if (session.rawState === 'blocked' || session.rawState === 'waiting') {
+          return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
+        }
+        const nextStore = markCardDone(store, session, Date.now())
+        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const snapshot = await publish(nextStore)
+        return { ok: true, message: '已确认完成', snapshot }
+      }
+      const record = store.records[id]
+      if (!record || record.bucket === 'working') return { ok: false, message: '该对话已关闭或不存在' }
+      if (record.lastRawState === 'blocked' || record.lastRawState === 'waiting') {
         return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
       }
-      const nextStore = markCardDone(await loadStore(), session, Date.now())
+      const nextStore = markStoredCardDone(store, id, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已确认完成', snapshot }
@@ -281,9 +363,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.reopen', ({ id }): Promise<ActionResult> =>
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
+      const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
-      const nextStore = reopenCardToReview(await loadStore(), session, Date.now())
+      if (session) {
+        const nextStore = reopenCardToReview(store, session, Date.now())
+        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const snapshot = await publish(nextStore)
+        return { ok: true, message: '已移回待我审查', snapshot }
+      }
+      if (!store.records[id] || store.records[id].bucket === 'working') {
+        return { ok: false, message: '该对话已关闭或不存在' }
+      }
+      const nextStore = reopenStoredCardToReview(store, id, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已移回待我审查', snapshot }
@@ -293,9 +384,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.archive', ({ id }): Promise<ActionResult> =>
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
+      const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
-      const nextStore = archiveCard(await loadStore(), session, Date.now())
+      if (!session && !store.records[id]) return { ok: false, message: '该对话已关闭或不存在' }
+      const nextStore = archiveCard(store, session ?? id, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已彻底关闭', snapshot }
@@ -305,9 +397,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('card.unarchive', ({ id }): Promise<ActionResult> =>
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
-      const session = liveSessions.find((s) => s.id === id)
-      if (!session) return { ok: false, message: '该对话已关闭或不存在' }
-      const nextStore = unarchiveCard(await loadStore(), id, Date.now())
+      const store = await loadStore()
+      if (!store.records[id]) return { ok: false, message: '该对话已关闭或不存在' }
+      const nextStore = unarchiveCard(store, id, Date.now())
       await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已恢复到最近完成', snapshot }
@@ -317,7 +409,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Keep `card.open` outside `serial()` so slow UI tab focus never blocks complete/reply/refresh actions.
   orca.panels.handle('card.open', async ({ id }): Promise<ActionResult> => {
     if (refreshedAt === 0) await serial(() => refreshInternal(false))
-    const session = liveSessions.find((s) => s.id === id)
+    const live = liveSessions.find((s) => s.id === id)
+    // Closed chat windows keep their card (最近完成) but disappear from `listSessions`; rebuild the
+    // identity/placement it left behind so the same Bot-chat / workspace / native-tab paths still run.
+    const session = live ?? storedSessionFor(await loadStore(), id)
     if (!session) return { ok: false, message: '该对话已关闭或不存在' }
     // Never auto-complete on open: card stays in Review until user replies or confirms done.
     if (session.botName) {
@@ -369,17 +464,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (openedWorkspace) {
       return {
         ok: true,
-        message: `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`
+        message: live
+          ? `已切到工作区「${session.workspace}」，点击「${session.title}」即可继续`
+          : `已切到工作区「${session.workspace}」；该对话窗口已关闭，无法自动定位原标签，请在 Orca 中重新打开「${session.title}」`
       }
     }
-    return cli.focusSession(session)
+    const focused = await cli.focusSession(session)
+    if (!live && focused.ok && focused.message) {
+      // `focusSession` only reached the workspace: report the closed window instead of implying it opened.
+      return {
+        ok: true,
+        message: `已定位到工作区「${session.workspace}」；该对话窗口已关闭，请在 Orca 中重新打开「${session.title}」`
+      }
+    }
+    return focused
   })
 
   orca.panels.handle('card.reply', ({ id, text }): Promise<ActionResult> =>
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
       const original = liveSessions.find((s) => s.id === id)
-      if (!original) return { ok: false, message: '该对话已关闭或不存在' }
+      if (!original) {
+        const known = (await loadStore()).records[id]
+        return {
+          ok: false,
+          message: known
+            ? '该对话窗口已关闭，无法直接回复；请点「去查看」重新打开后再回复'
+            : '该对话已关闭或不存在'
+        }
+      }
       const sent = await cli.sendReply(original, text)
       if (!sent.ok) return sent
       const now = Date.now()
