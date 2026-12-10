@@ -96,6 +96,62 @@ function sampleSnapshot(recentCompletedLimit = 5): BoardSnapshot {
   }
 }
 
+function findSectionHeading(
+  tree: unknown,
+  title: string
+): { level?: number; textWeight?: string; textTone?: string; textMuted?: boolean } | null {
+  if (!tree || typeof tree !== 'object') return null
+  const node = tree as {
+    type?: string
+    props?: Record<string, unknown>
+    children?: unknown[]
+  }
+  if (node.type === 'Heading' && node.props?.level === 3) {
+    const child = (node.children ?? []).find((c) => {
+      if (!c || typeof c !== 'object') return false
+      const textNode = c as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+      return textNode.type === 'Text' && (textNode.children ?? []).some((part) => part === title)
+    }) as { props?: Record<string, unknown> } | undefined
+    if (child) {
+      return {
+        level: 3,
+        textWeight: child.props?.weight as string | undefined,
+        textTone: child.props?.tone as string | undefined,
+        textMuted: child.props?.muted as boolean | undefined
+      }
+    }
+  }
+  for (const child of node.children ?? []) {
+    const hit = findSectionHeading(child, title)
+    if (hit) return hit
+  }
+  return null
+}
+
+test('section headings stay level-3 and carry badge-aligned tones with muted counts', async () => {
+  const snap = sampleSnapshot()
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+
+  const working = findSectionHeading(panel.tree(), '进行中')
+  const review = findSectionHeading(panel.tree(), '待我审查')
+  const done = findSectionHeading(panel.tree(), '最近完成')
+
+  assert.ok(working, '进行中 heading present')
+  assert.ok(review, '待我审查 heading present')
+  assert.ok(done, '最近完成 heading present')
+  assert.equal(working!.textWeight, 'semibold')
+  assert.equal(review!.textWeight, 'semibold')
+  assert.equal(done!.textWeight, 'semibold')
+  assert.equal(working!.textTone, 'accent')
+  assert.equal(review!.textTone, 'warning')
+  assert.equal(done!.textTone, 'success')
+  assert.equal(done!.textMuted, undefined)
+  // Counts stay muted and do not share the title tone.
+  assert.ok(panel.find({ text: /^1 条$/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
 test('shows 最近完成 by default and completes a review card on button press', async () => {
   let completedCalled: string | null = null
   const snap = sampleSnapshot()

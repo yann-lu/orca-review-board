@@ -520,6 +520,36 @@ function ArchivedRow({ card }: { card: ReviewCard }) {
   )
 }
 
+/**
+ * Section header: keep Heading level=3 for check/summary, but nest a semibold Text so the
+ * label can take a badge-aligned tone (Heading itself has no tone/weight props).
+ * Working=accent, review=warning, done=success; count stays muted so it never competes.
+ */
+function SectionHeading({
+  title,
+  count,
+  tone,
+  muted
+}: {
+  title: string
+  count: number
+  tone?: 'accent' | 'warning' | 'success' | 'neutral'
+  muted?: boolean
+}) {
+  return (
+    <Row justify="between" align="center" gap="xs">
+      <Heading level={3}>
+        <Text weight="semibold" tone={tone} muted={muted}>
+          {title}
+        </Text>
+      </Heading>
+      <Text size="xs" muted>
+        {count} 条
+      </Text>
+    </Row>
+  )
+}
+
 export default function Panel() {
   const snap = read(board)
   const isLoading = read(loading)
@@ -649,12 +679,7 @@ export default function Panel() {
         ) : null}
 
         <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Heading level={3}>进行中</Heading>
-            <Text size="xs" muted>
-              {workingCards.length} 条
-            </Text>
-          </Row>
+          <SectionHeading title="进行中" count={workingCards.length} tone="accent" />
 
           {workingCards.length === 0 ? (
             <Text size="xs" muted>
@@ -672,12 +697,7 @@ export default function Panel() {
         <Separator />
 
         <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Heading level={3}>待我审查</Heading>
-            <Text size="xs" muted>
-              {reviewCards.length} 条
-            </Text>
-          </Row>
+          <SectionHeading title="待我审查" count={reviewCards.length} tone="warning" />
 
           {reviewCards.length === 0 ? (
             <EmptyState
@@ -708,12 +728,7 @@ export default function Panel() {
           <>
             <Separator />
             <Stack gap="sm">
-              <Row justify="between" align="center">
-                <Heading level={3}>最近完成</Heading>
-                <Text size="xs" muted>
-                  {recentCompletedCards.length} 条
-                </Text>
-              </Row>
+              <SectionHeading title="最近完成" count={recentCompletedCards.length} tone="success" />
 
               {recentCompletedCards.length === 0 ? (
                 <Text size="xs" muted>
