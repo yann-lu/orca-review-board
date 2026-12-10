@@ -142,7 +142,7 @@ test('section headings stay level-3 and carry badge-aligned tones with muted cou
   assert.equal(working!.textWeight, 'semibold')
   assert.equal(review!.textWeight, 'semibold')
   assert.equal(done!.textWeight, 'semibold')
-  assert.equal(working!.textTone, 'accent')
+  assert.equal(working!.textTone, 'danger')
   assert.equal(review!.textTone, 'warning')
   assert.equal(done!.textTone, 'success')
   assert.equal(done!.textMuted, undefined)

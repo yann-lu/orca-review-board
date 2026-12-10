@@ -523,7 +523,7 @@ function ArchivedRow({ card }: { card: ReviewCard }) {
 /**
  * Section header: keep Heading level=3 for check/summary, but nest a semibold Text so the
  * label can take a badge-aligned tone (Heading itself has no tone/weight props).
- * Working=accent, review=warning, done=success; count stays muted so it never competes.
+ * Working=danger, review=warning, done=success; count stays muted so it never competes.
  */
 function SectionHeading({
   title,
@@ -533,7 +533,7 @@ function SectionHeading({
 }: {
   title: string
   count: number
-  tone?: 'accent' | 'warning' | 'success' | 'neutral'
+  tone?: 'accent' | 'warning' | 'success' | 'neutral' | 'danger'
   muted?: boolean
 }) {
   return (
@@ -679,7 +679,7 @@ export default function Panel() {
         ) : null}
 
         <Stack gap="sm">
-          <SectionHeading title="进行中" count={workingCards.length} tone="accent" />
+          <SectionHeading title="进行中" count={workingCards.length} tone="danger" />
 
           {workingCards.length === 0 ? (
             <Text size="xs" muted>
