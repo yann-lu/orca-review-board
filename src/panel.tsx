@@ -1,5 +1,5 @@
 // Orca right-sidebar Review Board panel (Chinese, high information scent).
-// Primary view shows「待我审查」and「进行中」, followed by a compact「最近完成」list
+// Primary view shows「进行中」and「待我审查」, followed by a compact「最近完成」list
 // where each row can be reopened, permanently closed (archived), or opened.
 import {
   atom,
@@ -650,6 +650,29 @@ export default function Panel() {
 
         <Stack gap="sm">
           <Row justify="between" align="center">
+            <Heading level={3}>进行中</Heading>
+            <Text size="xs" muted>
+              {workingCards.length} 条
+            </Text>
+          </Row>
+
+          {workingCards.length === 0 ? (
+            <Text size="xs" muted>
+              当前没有正在运行的对话。
+            </Text>
+          ) : (
+            <Stack gap="xs">
+              {workingCards.map((card) => (
+                <WorkingCardView key={card.id} card={card} />
+              ))}
+            </Stack>
+          )}
+        </Stack>
+
+        <Separator />
+
+        <Stack gap="sm">
+          <Row justify="between" align="center">
             <Heading level={3}>待我审查</Heading>
             <Text size="xs" muted>
               {reviewCards.length} 条
@@ -676,29 +699,6 @@ export default function Panel() {
             <Stack gap="xs">
               {reviewCards.map((card) => (
                 <ReviewCardView key={card.id} card={card} showLastReply={data.settings.showLastReply} />
-              ))}
-            </Stack>
-          )}
-        </Stack>
-
-        <Separator />
-
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Heading level={3}>进行中</Heading>
-            <Text size="xs" muted>
-              {workingCards.length} 条
-            </Text>
-          </Row>
-
-          {workingCards.length === 0 ? (
-            <Text size="xs" muted>
-              当前没有正在运行的对话。
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              {workingCards.map((card) => (
-                <WorkingCardView key={card.id} card={card} />
               ))}
             </Stack>
           )}

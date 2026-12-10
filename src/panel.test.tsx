@@ -117,7 +117,7 @@ test('shows 最近完成 by default and completes a review card on button press'
 
   panel = await mount(panelModule, { host })
 
-  // Review, Working, and the persistent 最近完成 block (with the done card) are all visible.
+  // Working, Review, and the persistent 最近完成 block (with the done card) are all visible.
   assert.ok(panel.find({ text: /首页导航改版/ }))
   assert.ok(panel.find({ text: /自动化部署流水线重构/ }))
   assert.ok(panel.find({ text: /最近完成/ }))
