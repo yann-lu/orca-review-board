@@ -1,7 +1,13 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import type { BotChatHistoryEntry, BotChatTitleEntry, FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
-import { hashText } from './state'
+import {
+  hashText,
+  STORAGE_SOFT_LIMIT_BYTES,
+  storeSerializedByteLength,
+  type PersistedReviewStore,
+  type StoredSessionRecord
+} from './state'
 import * as workerModule from './worker'
 
 afterEach(() => {
@@ -463,6 +469,85 @@ test('legacy snapshot-less records recover their closed Bot chats from bot histo
   const archiveRes = await worker.request('card.archive', { id: 'bot-legacy-1' })
   assert.equal(archiveRes.ok, true)
   assert.equal(archiveRes.snapshot?.cards.find((c) => c.id === 'bot-legacy-1')?.archived, true)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('oversized review-store-v1 is trimmed below the soft limit on load while keeping review and working', async () => {
+  const now = Date.now()
+  function fatDone(id: string, lastSeenAt: number): StoredSessionRecord {
+    return {
+      id,
+      bucket: 'done',
+      snapshot: {
+        kind: 'chat',
+        agent: 'cursor',
+        worktreeId: 'wt',
+        workspace: `工作区-${id}`,
+        repo: 'repo',
+        paneKey: `pane-${id}`,
+        title: `标题-${id}`,
+        replyPreview: 'y'.repeat(8_000),
+        updatedAt: lastSeenAt,
+        stateStartedAt: null
+      },
+      lastRawState: 'done',
+      lastUpdatedAt: lastSeenAt,
+      lastReplyHash: '1:a',
+      reviewSinceAt: null,
+      completedAt: lastSeenAt,
+      completedTurnAt: lastSeenAt,
+      completedReplyHash: '1:a',
+      lastSeenAt
+    }
+  }
+  const slim = (id: string, bucket: 'review' | 'working', lastSeenAt: number): StoredSessionRecord => ({
+    id,
+    bucket,
+    snapshot: {
+      kind: 'chat',
+      agent: 'cursor',
+      worktreeId: 'wt',
+      workspace: `工作区-${id}`,
+      repo: 'repo',
+      paneKey: `pane-${id}`,
+      title: `标题-${id}`,
+      replyPreview: '短',
+      updatedAt: lastSeenAt,
+      stateStartedAt: null
+    },
+    lastRawState: bucket === 'working' ? 'working' : 'done',
+    lastUpdatedAt: lastSeenAt,
+    lastReplyHash: '1:b',
+    reviewSinceAt: bucket === 'review' ? lastSeenAt : null,
+    completedAt: null,
+    completedTurnAt: null,
+    completedReplyHash: null,
+    lastSeenAt
+  })
+
+  const records: Record<string, StoredSessionRecord> = {
+    'keep-review': slim('keep-review', 'review', now - 60_000),
+    'keep-working': slim('keep-working', 'working', now - 50_000)
+  }
+  for (let i = 0; i < 40; i += 1) {
+    const id = `fat-${String(i).padStart(3, '0')}`
+    records[id] = fatDone(id, now - 40 * 60_000 + i * 60_000)
+  }
+  const oversized: PersistedReviewStore = { version: 1, bootstrapped: true, records }
+  assert.ok(storeSerializedByteLength(oversized) > STORAGE_SOFT_LIMIT_BYTES)
+
+  const sessionsRef: { list: LiveSession[] } = { list: [] }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ storage: { 'review-store-v1': oversized } })
+  const worker = await mountWorker(workerModule, { host })
+
+  await worker.request('board.get', { refresh: true })
+  const saved = host.data().storage['review-store-v1'] as PersistedReviewStore
+  assert.ok(storeSerializedByteLength(saved) <= STORAGE_SOFT_LIMIT_BYTES)
+  assert.ok(saved.records['keep-review'])
+  assert.ok(saved.records['keep-working'])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

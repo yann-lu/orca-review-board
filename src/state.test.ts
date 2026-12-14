@@ -29,7 +29,12 @@ import {
   reconcileSessions,
   reopenCardToReview,
   reopenStoredCardToReview,
-  unarchiveCard
+  STORAGE_SOFT_LIMIT_BYTES,
+  storeSerializedByteLength,
+  trimStoreForStorage,
+  unarchiveCard,
+  type PersistedReviewStore,
+  type StoredSessionRecord
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -1696,6 +1701,113 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+})
+
+describe('storage size trim', () => {
+  function fatDoneRecord(id: string, lastSeenAt: number, archived = false): StoredSessionRecord {
+    const pad = 'x'.repeat(8_000)
+    return {
+      id,
+      bucket: 'done',
+      snapshot: {
+        kind: 'chat',
+        agent: 'cursor',
+        worktreeId: 'wt',
+        workspace: `工作区-${id}`,
+        repo: 'repo',
+        paneKey: `pane-${id}`,
+        title: `标题-${id}`,
+        replyPreview: pad,
+        updatedAt: lastSeenAt,
+        stateStartedAt: null
+      },
+      lastRawState: 'done',
+      lastUpdatedAt: lastSeenAt,
+      lastReplyHash: '1:a',
+      reviewSinceAt: null,
+      completedAt: lastSeenAt,
+      completedTurnAt: lastSeenAt,
+      completedReplyHash: '1:a',
+      lastSeenAt,
+      ...(archived ? { archivedAt: lastSeenAt } : {})
+    }
+  }
+
+  function slimRecord(id: string, bucket: 'review' | 'working', lastSeenAt: number): StoredSessionRecord {
+    return {
+      id,
+      bucket,
+      snapshot: {
+        kind: 'chat',
+        agent: 'cursor',
+        worktreeId: 'wt',
+        workspace: `工作区-${id}`,
+        repo: 'repo',
+        paneKey: `pane-${id}`,
+        title: `标题-${id}`,
+        replyPreview: '短摘要',
+        updatedAt: lastSeenAt,
+        stateStartedAt: null
+      },
+      lastRawState: bucket === 'working' ? 'working' : 'done',
+      lastUpdatedAt: lastSeenAt,
+      lastReplyHash: '1:b',
+      reviewSinceAt: bucket === 'review' ? lastSeenAt : null,
+      completedAt: null,
+      completedTurnAt: null,
+      completedReplyHash: null,
+      lastSeenAt
+    }
+  }
+
+  test('trimStoreForStorage drops oldest non-archived done first and keeps review/working under the soft limit', () => {
+    const records: Record<string, StoredSessionRecord> = {
+      'keep-review': slimRecord('keep-review', 'review', 1),
+      'keep-working': slimRecord('keep-working', 'working', 2),
+      'done-old': fatDoneRecord('done-old', 10),
+      'done-mid': fatDoneRecord('done-mid', 20),
+      'done-new': fatDoneRecord('done-new', 30),
+      'arch-old': fatDoneRecord('arch-old', 5, true),
+      'arch-new': fatDoneRecord('arch-new', 40, true)
+    }
+    // Pad with enough fat done records that the serialized store exceeds the soft limit.
+    for (let i = 0; i < 40; i += 1) {
+      const id = `pad-done-${String(i).padStart(3, '0')}`
+      records[id] = fatDoneRecord(id, 100 + i)
+    }
+    const oversized: PersistedReviewStore = { version: 1, bootstrapped: true, records }
+    const before = storeSerializedByteLength(oversized)
+    assert.ok(before > STORAGE_SOFT_LIMIT_BYTES, `expected oversized store, got ${before} bytes`)
+
+    const trimmed = trimStoreForStorage(oversized)
+    const after = storeSerializedByteLength(trimmed)
+    assert.ok(after <= STORAGE_SOFT_LIMIT_BYTES, `trimmed payload still ${after} bytes`)
+    assert.ok(trimmed.records['keep-review'], 'review must survive trim')
+    assert.ok(trimmed.records['keep-working'], 'working must survive trim')
+    // Oldest non-archived done should go before any archived done.
+    assert.equal(trimmed.records['done-old'], undefined)
+    assert.ok(trimmed.records['arch-old'], 'archived done should outlive older non-archived done when space allows')
+  })
+
+  test('trimStoreForStorage falls through to archived done only after non-archived done are exhausted', () => {
+    const records: Record<string, StoredSessionRecord> = {
+      'keep-review': slimRecord('keep-review', 'review', 1),
+      'arch-a': fatDoneRecord('arch-a', 10, true),
+      'arch-b': fatDoneRecord('arch-b', 20, true)
+    }
+    for (let i = 0; i < 40; i += 1) {
+      const id = `only-arch-pad-${String(i).padStart(3, '0')}`
+      records[id] = fatDoneRecord(id, 100 + i, true)
+    }
+    const oversized: PersistedReviewStore = { version: 1, bootstrapped: true, records }
+    assert.ok(storeSerializedByteLength(oversized) > STORAGE_SOFT_LIMIT_BYTES)
+
+    const trimmed = trimStoreForStorage(oversized)
+    assert.ok(storeSerializedByteLength(trimmed) <= STORAGE_SOFT_LIMIT_BYTES)
+    assert.ok(trimmed.records['keep-review'])
+    // Oldest archived gone first once only archived done remain.
+    assert.equal(trimmed.records['arch-a'], undefined)
   })
 })
 

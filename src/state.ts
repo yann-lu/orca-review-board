@@ -68,6 +68,11 @@ export interface PersistedReviewStore {
 
 /** Offline records are kept this long after their session was last listed, then pruned (existing policy). */
 export const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000
+/**
+ * Soft ceiling for a single `orca.storage.set` payload (hard limit is 262144 bytes).
+ * Leave headroom so a concurrent poll cannot race past the hard limit.
+ */
+export const STORAGE_SOFT_LIMIT_BYTES = 240_000
 const QUICK_REPLY_GRACE_MS = 20_000
 const CHILD_HANDOFF_GRACE_MS = 45_000
 const COLD_AGENT_REPLY_WINDOW_MS = 3 * 60 * 1000
@@ -76,6 +81,59 @@ const TIMESTAMP_JITTER_MS = 5_000
 
 export function emptyStore(): PersistedReviewStore {
   return { version: 1, bootstrapped: false, delegationMigrationV3: true, records: {} }
+}
+
+/** UTF-8 byte length of the JSON that would be written to `orca.storage`. */
+export function storeSerializedByteLength(store: PersistedReviewStore): number {
+  return new TextEncoder().encode(JSON.stringify(store)).length
+}
+
+/**
+ * Drops oldest `done` records until the serialized store is under `maxBytes`.
+ * Eviction order: non-archived done → archived done → any remaining done.
+ * Never removes `review` or `working` records to free space.
+ */
+export function trimStoreForStorage(
+  storeInput: PersistedReviewStore,
+  maxBytes = STORAGE_SOFT_LIMIT_BYTES
+): PersistedReviewStore {
+  const store = normalizeStore(storeInput)
+  if (storeSerializedByteLength(store) <= maxBytes) return store
+
+  const records: Record<string, StoredSessionRecord> = { ...store.records }
+  const build = (): PersistedReviewStore => ({ ...store, records })
+
+  const dropOldestMatching = (predicate: (rec: StoredSessionRecord) => boolean): boolean => {
+    let oldest: StoredSessionRecord | null = null
+    for (const rec of Object.values(records)) {
+      if (!predicate(rec)) continue
+      if (
+        !oldest ||
+        rec.lastSeenAt < oldest.lastSeenAt ||
+        (rec.lastSeenAt === oldest.lastSeenAt && rec.id < oldest.id)
+      ) {
+        oldest = rec
+      }
+    }
+    if (!oldest) return false
+    delete records[oldest.id]
+    return true
+  }
+
+  // Prefer dropping completed cards the user has not archived.
+  while (storeSerializedByteLength(build()) > maxBytes) {
+    if (!dropOldestMatching((r) => r.bucket === 'done' && !r.archivedAt)) break
+  }
+  // Then drop archived completed cards (already hidden from「最近完成」).
+  while (storeSerializedByteLength(build()) > maxBytes) {
+    if (!dropOldestMatching((r) => r.bucket === 'done' && Boolean(r.archivedAt))) break
+  }
+  // Last resort: any remaining done (covers edge cases / partial archivedAt shapes).
+  while (storeSerializedByteLength(build()) > maxBytes) {
+    if (!dropOldestMatching((r) => r.bucket === 'done')) break
+  }
+
+  return build()
 }
 
 /** Builds the bounded display snapshot a card needs from a live session (never the full transcript). */

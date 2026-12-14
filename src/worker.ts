@@ -27,7 +27,10 @@ import {
   reconcileSessions,
   reopenCardToReview,
   reopenStoredCardToReview,
+  STORAGE_SOFT_LIMIT_BYTES,
+  storeSerializedByteLength,
   storedSessionFor,
+  trimStoreForStorage,
   unarchiveCard,
   type PersistedReviewStore,
   type StoredSessionRecord
@@ -98,8 +101,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /** Persist after trimming so a single `orca.storage.set` never exceeds the soft byte ceiling. */
+  async function saveStore(store: PersistedReviewStore): Promise<PersistedReviewStore> {
+    const trimmed = trimStoreForStorage(store)
+    await orca.storage.set(STORE_KEY, trimmed as unknown as Record<string, never>)
+    return trimmed
+  }
+
   async function loadStore(): Promise<PersistedReviewStore> {
-    return normalizeStore(await orca.storage.get(STORE_KEY))
+    const store = normalizeStore(await orca.storage.get(STORE_KEY))
+    // An already-oversized store (written before the soft limit existed) must shrink before the next set.
+    if (storeSerializedByteLength(store) > STORAGE_SOFT_LIMIT_BYTES) {
+      orca.log(
+        `review-store-v1 oversized (${storeSerializedByteLength(store)} bytes); trimming oldest done records before write-back`
+      )
+      return saveStore(store)
+    }
+    return store
   }
 
   let legacyBackfillAttempted = false
@@ -155,9 +173,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         return store
       }
       const nextStore: PersistedReviewStore = { ...store, records }
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const saved = await saveStore(nextStore)
       orca.log(`legacy card backfill: restored ${restored} closed Bot chat card(s) from bot history`)
-      return nextStore
+      return saved
     } catch (err) {
       orca.log(`legacy card backfill skipped: ${(err as Error).message}`)
       return store
@@ -265,7 +283,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
     })
     refreshedAt = now
-    await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+    const savedStore = await saveStore(nextStore)
 
     if (fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
       const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
@@ -290,7 +308,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const snapshot = await buildSnapshot(nextStore)
+    const snapshot = await buildSnapshot(savedStore)
     await updateStatusBar(snapshot.counts)
     if (push) orca.panels.post('board.changed', snapshot)
     return snapshot
@@ -343,8 +361,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (session.rawState === 'blocked' || session.rawState === 'waiting') {
           return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
         }
-        const nextStore = markCardDone(store, session, Date.now())
-        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const nextStore = await saveStore(markCardDone(store, session, Date.now()))
         const snapshot = await publish(nextStore)
         return { ok: true, message: '已确认完成', snapshot }
       }
@@ -353,8 +370,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (record.lastRawState === 'blocked' || record.lastRawState === 'waiting') {
         return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
       }
-      const nextStore = markStoredCardDone(store, id, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const nextStore = await saveStore(markStoredCardDone(store, id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已确认完成', snapshot }
     })
@@ -366,16 +382,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
       if (session) {
-        const nextStore = reopenCardToReview(store, session, Date.now())
-        await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+        const nextStore = await saveStore(reopenCardToReview(store, session, Date.now()))
         const snapshot = await publish(nextStore)
         return { ok: true, message: '已移回待我审查', snapshot }
       }
       if (!store.records[id] || store.records[id].bucket === 'working') {
         return { ok: false, message: '该对话已关闭或不存在' }
       }
-      const nextStore = reopenStoredCardToReview(store, id, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const nextStore = await saveStore(reopenStoredCardToReview(store, id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已移回待我审查', snapshot }
     })
@@ -387,8 +401,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
       if (!session && !store.records[id]) return { ok: false, message: '该对话已关闭或不存在' }
-      const nextStore = archiveCard(store, session ?? id, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const nextStore = await saveStore(archiveCard(store, session ?? id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已彻底关闭', snapshot }
     })
@@ -399,8 +412,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (refreshedAt === 0) await refreshInternal(false)
       const store = await loadStore()
       if (!store.records[id]) return { ok: false, message: '该对话已关闭或不存在' }
-      const nextStore = unarchiveCard(store, id, Date.now())
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
+      const nextStore = await saveStore(unarchiveCard(store, id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已恢复到最近完成', snapshot }
     })
@@ -513,8 +525,8 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           : s
       )
-      await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
-      const snapshot = await publish(nextStore)
+      const savedStore = await saveStore(nextStore)
+      const snapshot = await publish(savedStore)
       return { ok: true, message: sent.message, snapshot }
     })
   )
