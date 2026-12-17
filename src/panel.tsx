@@ -67,11 +67,42 @@ function agentLabel(agent: string): string {
 }
 
 /**
- * Card subtitle: `工作区 / Agent`, or just `Agent` when the title already IS the workspace name
- * (Bot sessions without a resolvable real chat title fall back to the Bot name as both).
+ * Card subtitle. Ordinary conversations keep the muted `工作区 / Agent` line (or just `Agent` when
+ * the title already IS the workspace name). Bot conversations keep workspace and Agent muted while
+ * highlighting `来自 <Bot名>` with the theme accent, and omit the workspace when it matches the Bot.
  */
-function cardSubtitle(card: ReviewCard): string {
-  return card.title === card.workspace ? agentLabel(card.agent) : `${card.workspace} / ${agentLabel(card.agent)}`
+function CardSubtitle({ card, runningAt }: { card: ReviewCard; runningAt?: number }) {
+  const agent = agentLabel(card.agent)
+  const botName = (card.botName || '').trim()
+  const workspace = (card.workspace || '').trim()
+  const running =
+    runningAt && runningAt > 0 ? (
+      <>
+        {' / 已运行 '}
+        <RelativeTime at={runningAt} format="duration" muted />
+      </>
+    ) : null
+
+  if (!botName) {
+    return (
+      <Text size="xs" muted>
+        {card.title === card.workspace ? agent : `${card.workspace} / ${agent}`}
+        {running}
+      </Text>
+    )
+  }
+
+  const showWorkspace = Boolean(workspace) && workspace.toLowerCase() !== botName.toLowerCase()
+  return (
+    <Text size="xs" truncate>
+      {showWorkspace ? <Text muted>{`${workspace} / `}</Text> : null}
+      <Text tone="accent" weight="semibold">
+        {`来自 ${botName}`}
+      </Text>
+      {agent ? <Text muted>{` / ${agent}`}</Text> : null}
+      {running ? <Text muted>{running}</Text> : null}
+    </Text>
+  )
 }
 
 function syncScopeSetting(snap: BoardSnapshot): void {
@@ -310,9 +341,7 @@ function ReviewCardView({
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Box grow shrink minWidth={0}>
-          <Text size="xs" muted>
-            {cardSubtitle(card)}
-          </Text>
+          <CardSubtitle card={card} />
         </Box>
         {displayTime > 0 ? (
           <Text size="xs" muted>
@@ -442,12 +471,7 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
         <Box grow shrink minWidth={0}>
-          <Text size="xs" muted>
-            {cardSubtitle(card)}
-            {startedAt > 0 ? ' / ' : ''}
-            {startedAt > 0 ? '已运行 ' : ''}
-            {startedAt > 0 ? <RelativeTime at={startedAt} format="duration" muted /> : null}
-          </Text>
+          <CardSubtitle card={card} runningAt={startedAt > 0 ? startedAt : undefined} />
         </Box>
         <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
           去查看
@@ -488,9 +512,7 @@ function RecentCompletedRow({ card }: { card: ReviewCard }) {
       </Row>
       <Row justify="between" align="center" gap="xs" wrap>
         <Box grow shrink minWidth={0}>
-          <Text size="xs" muted>
-            {cardSubtitle(card)}
-          </Text>
+          <CardSubtitle card={card} />
         </Box>
         {completedAt > 0 ? (
           <Text size="xs" muted>
@@ -510,6 +532,9 @@ function ArchivedRow({ card }: { card: ReviewCard }) {
         <Text size="xs" truncate>
           {card.title}
         </Text>
+        {card.botName ? (
+          <CardSubtitle card={card} />
+        ) : null}
       </Box>
       <Box direction="row" shrink={false}>
         <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleUnarchive(card.id)}>
@@ -607,14 +632,16 @@ export default function Panel() {
         ? null
         : validFilter
 
+  // Bot home chats never reach the board; filtering here also keeps stale snapshots out.
+  const nonHomeCards = data.cards.filter((c) => !c.botHome)
   const visibleCards = effectiveWorkspace
-    ? data.cards.filter((c) => c.workspace === effectiveWorkspace)
-    : data.cards
+    ? nonHomeCards.filter((c) => c.workspace === effectiveWorkspace)
+    : nonHomeCards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
   const workingCards = visibleCards.filter((c) => c.bucket === 'working')
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
-  // Bot home chats are permanent (unclosable in Orca), so they never show up in 最近完成 / 已关闭.
+  // Keep the guard for stale snapshots so Bot home chats never show up in 最近完成 / 已关闭.
   const closableDoneCards = doneCards.filter((c) => !c.botHome)
   const archivedCards = closableDoneCards.filter((c) => c.archived)
   const recentLimit = data.settings.recentCompletedLimit

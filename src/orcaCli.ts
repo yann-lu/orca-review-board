@@ -30,6 +30,8 @@ export interface OrcaCliAdapter {
   listBotChatHistory(): Promise<Map<string, BotChatHistoryEntry>>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
+  /** Best-effort mark a workspace completed and clear its unread dot in Orca's native sidebar. */
+  completeWorktree(worktreeId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
     title: string,
     options?: FocusNativeChatOptions
@@ -122,6 +124,24 @@ export function bareSessionId(id: string | null | undefined): string {
 export function formatSessionRef(sessionId: string): string {
   const bare = sessionId.replace(/^chat:/i, '').replace(/^orca_session_id:/i, '').trim()
   return `orca_session_id:${bare}`
+}
+
+/**
+ * Normalizes a worktree id from `orca agent list` into a selector accepted by `orca worktree set/show`:
+ * `folder:<id>` stays as-is, while `<repoId>::<path>` needs the documented `id:` prefix.
+ */
+export function normalizeWorktreeSelector(worktreeId: string): string {
+  const raw = (worktreeId || '').trim()
+  if (!raw) return ''
+  if (/^(?:folder:|id:|identity:|name:|path:)/.test(raw)) return raw
+  return `id:${raw}`
+}
+
+/** CLI arguments that mark the workspace completed and clear its unread dot. */
+export function buildWorktreeCompletedArgs(worktreeId: string): string[] | null {
+  const selector = normalizeWorktreeSelector(worktreeId)
+  if (!selector) return null
+  return ['worktree', 'set', '--worktree', selector, '--workspace-status', 'completed', '--read', '--json']
 }
 
 /** Raw row shape of `orca bot chats --bot <name> --all --json` (`result.chats[]`). */
@@ -1435,6 +1455,16 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
 
     listBotChatHistory,
 
+    async completeWorktree(worktreeId: string): Promise<{ ok: boolean; error?: string }> {
+      const args = buildWorktreeCompletedArgs(worktreeId)
+      if (!args) return { ok: false, error: '缺少工作区编号' }
+      const res = await runOrcaJson(args, 10000, tmpdir())
+      if (!res.ok) {
+        return { ok: false, error: res.error || '同步 Orca 工作区状态失败' }
+      }
+      return { ok: true }
+    },
+
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {
       const bot = botName.trim()
       const bareId = sessionId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').trim()
@@ -1484,9 +1514,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       if (!session.worktreeId) {
         return { ok: false, message: `请在左侧栏点击工作区「${session.workspace}」中的「${session.title}」` }
       }
-      const wtSelector = /^(?:folder:|id:|identity:|name:|path:)/.test(session.worktreeId)
-        ? session.worktreeId
-        : `id:${session.worktreeId}`
+      const wtSelector = normalizeWorktreeSelector(session.worktreeId)
       const act = await runOrcaJson(['worktree', 'activate', '--worktree', wtSelector, '--json'])
       if (!act.ok) {
         return {

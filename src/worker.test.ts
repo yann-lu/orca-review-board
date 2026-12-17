@@ -2,7 +2,9 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { LiveSession } from './protocol'
 import type { BotChatHistoryEntry, BotChatTitleEntry, FocusNativeChatOptions, OrcaCliAdapter } from './orcaCli'
 import {
+  emptyStore,
   hashText,
+  markCardDone,
   STORAGE_SOFT_LIMIT_BYTES,
   storeSerializedByteLength,
   type PersistedReviewStore,
@@ -23,6 +25,8 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   botTitleCalls: string[]
   botHistory: Map<string, BotChatHistoryEntry>
   botHistoryCalls: number
+  completedWorktrees: string[]
+  completeWorktreeError: string | null
 } {
   const sentReplies: { id: string; text: string }[] = []
   const focused: string[] = []
@@ -31,6 +35,7 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
   const focusedTabOptions: (FocusNativeChatOptions | undefined)[] = []
   const botTitleCalls: string[] = []
   const botHistory = new Map<string, BotChatHistoryEntry>()
+  const completedWorktrees: string[] = []
   const mock: OrcaCliAdapter & {
     sentReplies: typeof sentReplies
     focused: typeof focused
@@ -40,6 +45,8 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     botTitleCalls: typeof botTitleCalls
     botHistory: typeof botHistory
     botHistoryCalls: number
+    completedWorktrees: typeof completedWorktrees
+    completeWorktreeError: string | null
   } = {
     sentReplies,
     focused,
@@ -49,6 +56,8 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     botTitleCalls,
     botHistory,
     botHistoryCalls: 0,
+    completedWorktrees,
+    completeWorktreeError: null,
     async listSessions() {
       return [...sessionsRef.list]
     },
@@ -67,6 +76,13 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     },
     async focusBotChat(botName, sessionId) {
       focusedBots.push({ botName, sessionId })
+      return { ok: true }
+    },
+    async completeWorktree(worktreeId) {
+      completedWorktrees.push(worktreeId)
+      if (mock.completeWorktreeError) {
+        return { ok: false, error: mock.completeWorktreeError }
+      }
       return { ok: true }
     },
     async focusNativeChatTab(title, options) {
@@ -389,7 +405,7 @@ test('a legacy store without display snapshots neither resets nor crashes, and a
   await worker.deactivate()
 })
 
-test('legacy snapshot-less records recover their closed Bot chats from bot history (exact id match only)', async () => {
+test('legacy snapshot-less records recover closed Bot chats and drop legacy home chats', async () => {
   const now = Date.now()
   const botChat = {
     id: 'bot-legacy-1',
@@ -441,22 +457,25 @@ test('legacy snapshot-less records recover their closed Bot chats from bot histo
   })
   workerModule.__setCliAdapterForTests(cli)
 
-  const worker = await mountWorker(workerModule, { host: mockHost({ storage: { 'review-store-v1': legacyStore } }) })
+  const host = mockHost({ storage: { 'review-store-v1': legacyStore } })
+  const worker = await mountWorker(workerModule, { host })
   const snap = await worker.request('board.get', { refresh: true })
   assert.equal(snap.error, null)
-  // Exactly two recoverable Bot chats render; the unmatched plain chat stays invisible (no title/workspace anywhere).
-  assert.equal(snap.cards.length, 2)
+  // Only the ordinary Bot chat renders; the home chat is purged and the plain chat has no recoverable snapshot.
+  assert.equal(snap.cards.length, 1)
   const recovered = snap.cards.find((c) => c.id === 'bot-legacy-1')
   assert.equal(recovered?.bucket, 'done')
   assert.equal(recovered?.title, '报表联动收尾')
   assert.equal(recovered?.workspace, '个人杂项助手')
   assert.equal(recovered?.repo, 'Bots')
+  assert.equal(recovered?.botName, '个人杂项助手')
   assert.equal(recovered?.replyPreview, '报表联动已改完，等你验收。')
   assert.equal(recovered?.botHome, false)
-  const recoveredHome = snap.cards.find((c) => c.id === 'bot-legacy-home')
-  assert.equal(recoveredHome?.title, '主聊天')
-  assert.equal(recoveredHome?.botHome, true)
+  assert.equal(snap.cards.find((c) => c.id === 'bot-legacy-home'), undefined)
   assert.equal(snap.cards.find((c) => c.id === 'plain-legacy'), undefined)
+  const saved = host.data().storage['review-store-v1'] as PersistedReviewStore
+  assert.equal(saved.records['bot-legacy-home'], undefined)
+  assert.ok(saved.records['bot-legacy-1'])
   // Attempted once per worker start, not on every poll.
   assert.equal(cli.botHistoryCalls, 1)
   await worker.request('board.get', { refresh: true })
@@ -662,6 +681,234 @@ test('Bot chat cards use the real conversation title resolved by the CLI adapter
   assert.equal(card?.workspace, '个人杂项助手')
   // Titles come from the adapter's `listSessions`, so the worker itself never runs a second CLI pass.
   assert.deepEqual(cli.botTitleCalls, [])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('Bot home chats never appear on the board, notify, and persisted home records are removed on refresh', async () => {
+  const now = Date.now()
+  const persistedHome = markCardDone(
+    emptyStore(),
+    {
+      id: 'bot-home',
+      kind: 'chat',
+      agent: 'claude',
+      rawState: 'done',
+      worktreeId: 'folder:bot-home-wt',
+      workspace: '个人学习助手',
+      repo: 'Bots',
+      paneKey: 'p-bot-home',
+      title: '主聊天',
+      lastAssistantMessage: '旧主聊天回复',
+      updatedAt: now - 5000,
+      botName: '个人学习助手',
+      isBotHomeChat: true
+    },
+    now - 4000
+  )
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-home',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'folder:bot-home-wt',
+        workspace: '个人学习助手',
+        repo: 'Bots',
+        paneKey: 'p-bot-home',
+        title: '主聊天',
+        lastAssistantMessage: '',
+        updatedAt: now - 1000,
+        botName: '个人学习助手',
+        isBotHomeChat: true
+      },
+      {
+        id: 'bot-normal',
+        kind: 'chat',
+        agent: 'cursor',
+        rawState: 'working',
+        worktreeId: 'folder:bot-normal-wt',
+        workspace: '个人杂项助手',
+        repo: 'Bots',
+        paneKey: 'p-bot-normal',
+        title: '报表联动收尾',
+        lastAssistantMessage: '',
+        updatedAt: now - 1000,
+        botName: '个人杂项助手'
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({
+    storage: { 'review-store-v1': { version: 1, bootstrapped: true, records: persistedHome.records } },
+    settings: { notifyOnReviewReady: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.cards.some((c) => c.id === 'bot-home'), false)
+  assert.equal(snap1.counts.working, 1)
+  assert.equal(snap1.counts.review, 0)
+  assert.equal(snap1.counts.done, 0)
+  assert.equal(snap1.workspaces.some((w) => w.name === '个人学习助手'), false)
+  assert.equal(snap1.cards.find((c) => c.id === 'bot-normal')?.botName, '个人杂项助手')
+  const saved = host.data().storage['review-store-v1'] as PersistedReviewStore
+  assert.equal(saved.records['bot-home'], undefined)
+  assert.ok(saved.records['bot-normal'])
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  // Home chat finishes with a new reply: still excluded and still no notification.
+  sessionsRef.list = sessionsRef.list.map((s) =>
+    s.id === 'bot-home'
+      ? { ...s, rawState: 'done', lastAssistantMessage: '主聊天已回复', updatedAt: now + 1000 }
+      : s
+  )
+  const snap2 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap2.cards.some((c) => c.id === 'bot-home'), false)
+  assert.equal(snap2.counts.review, 0)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('confirming a card syncs native completed status only once no other review/working card shares the worktree', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'wt-shared-a',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'repo-1::/path/shared',
+        workspace: '共享工作区',
+        repo: 'repo-1',
+        paneKey: 'p-a',
+        title: '共享任务 A',
+        lastAssistantMessage: 'A 已完成',
+        updatedAt: 2000
+      },
+      {
+        id: 'wt-shared-b',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'repo-1::/path/shared',
+        workspace: '共享工作区',
+        repo: 'repo-1',
+        paneKey: 'p-b',
+        title: '共享任务 B',
+        lastAssistantMessage: 'B 已完成',
+        updatedAt: 3000
+      },
+      {
+        id: 'wt-folder-c',
+        kind: 'chat',
+        agent: 'cursor',
+        rawState: 'done',
+        worktreeId: 'folder:other-wt',
+        workspace: '另一工作区',
+        repo: '',
+        paneKey: 'p-c',
+        title: '文件夹任务 C',
+        lastAssistantMessage: 'C 已完成',
+        updatedAt: 4000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+  await worker.request('board.get', { refresh: true })
+
+  const first = await worker.request('card.complete', { id: 'wt-shared-a' })
+  assert.equal(first.ok, true)
+  assert.deepEqual(cli.completedWorktrees, [])
+
+  const second = await worker.request('card.complete', { id: 'wt-shared-b' })
+  assert.equal(second.ok, true)
+  assert.deepEqual(cli.completedWorktrees, ['repo-1::/path/shared'])
+
+  // A pending card in a different worktree does not block this worktree's completion sync.
+  const third = await worker.request('card.complete', { id: 'wt-folder-c' })
+  assert.equal(third.ok, true)
+  assert.deepEqual(cli.completedWorktrees, ['repo-1::/path/shared', 'folder:other-wt'])
+  assert.equal(second.message, '已确认完成')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('native worktree sync failure never blocks confirming the card', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'sync-fail',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'folder:sync-wt',
+        workspace: '同步失败测试',
+        repo: '',
+        paneKey: 'p-sync',
+        title: '同步失败仍完成',
+        lastAssistantMessage: '完成了',
+        updatedAt: 2000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  cli.completeWorktreeError = 'Orca CLI 不可用'
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+  await worker.request('board.get', { refresh: true })
+
+  const res = await worker.request('card.complete', { id: 'sync-fail' })
+  assert.equal(res.ok, true)
+  assert.equal(res.snapshot?.cards.find((c) => c.id === 'sync-fail')?.bucket, 'done')
+  assert.equal(res.snapshot?.counts.review, 0)
+  assert.equal(res.snapshot?.counts.done, 1)
+  assert.ok(res.message?.includes('Orca 原生状态同步失败'))
+  assert.deepEqual(cli.completedWorktrees, ['folder:sync-wt'])
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('offline confirmation uses the persisted snapshot worktreeId for native status sync', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'offline-sync',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'folder:offline-wt',
+        workspace: '离线同步',
+        repo: '',
+        paneKey: 'p-offline',
+        title: '离线确认',
+        lastAssistantMessage: '完成了',
+        updatedAt: 2000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, {
+    host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  })
+  await worker.request('board.get', { refresh: true })
+  sessionsRef.list = []
+  const res = await worker.request('card.complete', { id: 'offline-sync' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(cli.completedWorktrees, ['folder:offline-wt'])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

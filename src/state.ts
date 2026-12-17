@@ -547,6 +547,7 @@ export function isAgentReviewedTurn(
  *    rather than cluttering the user's `review` queue; direct human turns on the same session still enter `review`.
  * 5. `done` human-owned sessions and top-level Bots stay in `review` until the user explicitly clicks「确认完成」.
  * 6. Viewing/focusing a session NEVER clears `review`.
+ * 7. Bot home chats (`isBotHomeChat`) never enter the board or persist as review/working/done records.
  */
 export function reconcileSessions(
   prevInput: PersistedReviewStore,
@@ -556,12 +557,19 @@ export function reconcileSessions(
   const prev = normalizeStore(prevInput)
   const nextRecords: Record<string, StoredSessionRecord> = {}
   const liveIds = new Set<string>()
+  const homeLiveIds = new Set<string>()
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
   const runLegacyDelegationMigration = !prev.delegationMigrationV3 && sessions.length > 0
 
   for (const s of sessions) {
+    if (s.isBotHomeChat) {
+      homeLiveIds.add(s.id)
+      homeLiveIds.add(s.id.toLowerCase())
+      continue
+    }
     liveIds.add(s.id)
+    liveIds.add(s.id.toLowerCase())
     const old = prev.records[s.id]
     const replyHash = hashText(s.lastAssistantMessage)
     const activeChildren = s.activeChildCount ?? 0
@@ -849,7 +857,10 @@ export function reconcileSessions(
   }
 
   for (const [id, rec] of Object.entries(prev.records)) {
-    if (liveIds.has(id)) continue
+    if (liveIds.has(id) || liveIds.has(id.toLowerCase())) continue
+    // Bot home chats never enter the board: drop persisted records instead of retaining them as closed cards.
+    if (homeLiveIds.has(id) || homeLiveIds.has(id.toLowerCase())) continue
+    if (rec.snapshot?.isBotHomeChat === true) continue
     if (options.now - rec.lastSeenAt <= PRUNE_AFTER_MS) {
       nextRecords[id] = rec
     }
@@ -1155,6 +1166,7 @@ export function buildCards(
 } {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
+  const homeLiveIds = new Set<string>()
 
   const recordWorkspace = (name: string, repo: string, bucket: ReviewBucket): void => {
     const ws = wsMap.get(name) ?? { name, repo, reviewCount: 0, workingCount: 0 }
@@ -1164,6 +1176,11 @@ export function buildCards(
   }
 
   for (const s of sessions) {
+    if (s.isBotHomeChat) {
+      homeLiveIds.add(s.id)
+      homeLiveIds.add(s.id.toLowerCase())
+      continue
+    }
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
     const rec = store.records[s.id]
     const activeChildCount = s.activeChildCount ?? 0
@@ -1176,6 +1193,7 @@ export function buildCards(
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
+    const botName = (s.botName || '').trim()
     cards.push({
       id: s.id,
       kind: s.kind,
@@ -1193,6 +1211,7 @@ export function buildCards(
       title: s.title || s.workspace || '未命名对话',
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
+      ...(botName ? { botName } : {}),
       stateStartedAt: s.stateStartedAt && s.stateStartedAt > 0 ? s.stateStartedAt : null,
       reviewSinceAt: rec?.reviewSinceAt ?? null,
       completedAt: rec?.completedAt ?? null,
@@ -1207,18 +1226,21 @@ export function buildCards(
   // an id present in `sessions` above is skipped here, so a card is never drawn twice.
   const liveIds = new Set<string>()
   for (const s of sessions) {
+    if (s.isBotHomeChat) continue
     liveIds.add(s.id)
     liveIds.add(s.id.toLowerCase())
   }
   for (const rec of Object.values(store.records)) {
     if (liveIds.has(rec.id) || liveIds.has(rec.id.toLowerCase())) continue
+    if (homeLiveIds.has(rec.id) || homeLiveIds.has(rec.id.toLowerCase())) continue
     // A `working` record whose session vanished must not pose as a live run: nothing is running.
     if (rec.bucket === 'working') continue
     // Records written before 0.2.5 kept no display snapshot; there is no title/workspace to draw from.
     const snap = readSnapshot(rec.snapshot)
-    if (!snap) continue
+    if (!snap || snap.isBotHomeChat) continue
     const workspace = snap.workspace || '未分组工作区'
     if (isWorkspaceHidden(workspace, hiddenWorkspaces)) continue
+    const botName = (snap.botName || '').trim()
     cards.push({
       id: rec.id,
       kind: snap.kind,
@@ -1235,6 +1257,7 @@ export function buildCards(
       title: snap.title || workspace || '未命名对话',
       replyPreview: snap.replyPreview,
       updatedAt: snap.updatedAt || rec.lastUpdatedAt || 0,
+      ...(botName ? { botName } : {}),
       stateStartedAt: snap.stateStartedAt,
       reviewSinceAt: rec.reviewSinceAt ?? null,
       completedAt: rec.completedAt ?? null,

@@ -12,7 +12,7 @@ import type {
   LiveSession,
   WorkspaceScopeSetting
 } from './protocol'
-import { bareSessionId, createOrcaCliAdapter, type OrcaCliAdapter } from './orcaCli'
+import { bareSessionId, createOrcaCliAdapter, normalizeWorktreeSelector, type OrcaCliAdapter } from './orcaCli'
 import {
   archiveCard,
   buildCards,
@@ -126,8 +126,10 @@ export default function activate(orca: OrcaWorkerApi): void {
    * One-time, bounded backfill for records written by versions before 0.2.5 (no display snapshot).
    * A closed conversation cannot be looked up by session id, but a Bot's own chat list (`bot list` +
    * `bot chats --all`) still names every chat it ever had. Exact-id matches persist the display
-   * fields, so those completed Bot chats render again. Non-Bot legacy records stay untouched and are
-   * pruned by the existing 7-day rule; they have no recoverable title/workspace anywhere.
+   * fields, so those completed Bot chats render again. Matches that turn out to be a Bot's permanent
+   * home chat are dropped instead, since home chats never belong on the board. Non-Bot legacy records
+   * stay untouched and are pruned by the existing 7-day rule; they have no recoverable title/workspace
+   * anywhere.
    */
   async function backfillLegacyCardSnapshots(
     store: PersistedReviewStore,
@@ -143,10 +145,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const history = await cli.listBotChatHistory()
       const records: Record<string, StoredSessionRecord> = { ...store.records }
       let restored = 0
+      let removedHome = 0
       for (const rec of candidates) {
         const hit = history.get(bareSessionId(rec.id))
         if (!hit) continue
-        const title = hit.home ? '主聊天' : hit.title || hit.botName
+        if (hit.home) {
+          delete records[rec.id]
+          removedHome += 1
+          continue
+        }
+        const title = hit.title || hit.botName
         records[rec.id] = {
           ...rec,
           snapshot: {
@@ -160,13 +168,12 @@ export default function activate(orca: OrcaWorkerApi): void {
             replyPreview: compactReply(hit.lastSaid || hit.lastAsked),
             updatedAt: hit.lastActivityAt || rec.lastUpdatedAt || now,
             stateStartedAt: null,
-            botName: hit.botName,
-            ...(hit.home ? { isBotHomeChat: true } : {})
+            botName: hit.botName
           }
         }
         restored += 1
       }
-      if (restored === 0) {
+      if (restored === 0 && removedHome === 0) {
         orca.log(
           `legacy card backfill: ${candidates.length} snapshot-less record(s), none belongs to a reachable Bot chat`
         )
@@ -174,7 +181,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const nextStore: PersistedReviewStore = { ...store, records }
       const saved = await saveStore(nextStore)
-      orca.log(`legacy card backfill: restored ${restored} closed Bot chat card(s) from bot history`)
+      const parts: string[] = []
+      if (restored > 0) parts.push(`restored ${restored} closed Bot chat card(s) from bot history`)
+      if (removedHome > 0) parts.push(`removed ${removedHome} legacy Bot home chat record(s)`)
+      orca.log(`legacy card backfill: ${parts.join('; ')}`)
       return saved
     } catch (err) {
       orca.log(`legacy card backfill skipped: ${(err as Error).message}`)
@@ -247,6 +257,52 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /**
+   * Best-effort sync of Orca's workspace-level status after a card is confirmed complete.
+   * Only marks the worktree completed when no other review/working card shares it.
+   */
+  async function syncWorktreeCompletedAfterConfirm(
+    store: PersistedReviewStore,
+    completedId: string,
+    worktreeId: string
+  ): Promise<string | null> {
+    const rawWorktreeId = (worktreeId || '').trim()
+    if (!rawWorktreeId) {
+      orca.log(`worktree status sync skipped for ${completedId}: no worktreeId`)
+      return '未找到对应工作区'
+    }
+    const selector = normalizeWorktreeSelector(rawWorktreeId)
+    if (!selector) {
+      orca.log(`worktree status sync skipped for ${completedId}: invalid worktreeId`)
+      return '工作区编号无效'
+    }
+    const { cards } = buildCards(store, liveSessions, [])
+    const hasOtherPending = cards.some(
+      (card) =>
+        card.id !== completedId &&
+        (card.bucket === 'review' || card.bucket === 'working') &&
+        normalizeWorktreeSelector(card.worktreeId) === selector
+    )
+    if (hasOtherPending) {
+      orca.log(`worktree status sync skipped for ${selector}: other review/working cards remain`)
+      return null
+    }
+    try {
+      const res = await cli.completeWorktree(rawWorktreeId)
+      if (!res.ok) {
+        const reason = res.error || '未知错误'
+        orca.log(`worktree status sync failed for ${selector}: ${reason}`)
+        return reason
+      }
+      orca.log(`worktree status synced to completed: ${selector}`)
+      return null
+    } catch (err) {
+      const reason = (err as Error).message || '未知错误'
+      orca.log(`worktree status sync failed for ${selector}: ${reason}`)
+      return reason
+    }
+  }
+
   async function publish(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const snapshot = await buildSnapshot(store)
     await updateStatusBar(snapshot.counts)
@@ -286,7 +342,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const savedStore = await saveStore(nextStore)
 
     if (fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
-      const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
+      const visibleNew = newlyInReview.filter(
+        (s) => !s.isBotHomeChat && !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces)
+      )
       if (visibleNew.length === 1) {
         const one = visibleNew[0]
         void orca.host
@@ -361,18 +419,31 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (session.rawState === 'blocked' || session.rawState === 'waiting') {
           return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
         }
+        const worktreeId =
+          (session.worktreeId || '').trim() || store.records[id]?.snapshot?.worktreeId || ''
         const nextStore = await saveStore(markCardDone(store, session, Date.now()))
+        const syncError = await syncWorktreeCompletedAfterConfirm(nextStore, id, worktreeId)
         const snapshot = await publish(nextStore)
-        return { ok: true, message: '已确认完成', snapshot }
+        return {
+          ok: true,
+          message: syncError ? `已确认完成（Orca 原生状态同步失败：${syncError}）` : '已确认完成',
+          snapshot
+        }
       }
       const record = store.records[id]
       if (!record || record.bucket === 'working') return { ok: false, message: '该对话已关闭或不存在' }
       if (record.lastRawState === 'blocked' || record.lastRawState === 'waiting') {
         return { ok: false, message: '该对话正在等你拍板处理，请先点「去查看」回复或放行' }
       }
+      const worktreeId = (record.snapshot?.worktreeId || '').trim()
       const nextStore = await saveStore(markStoredCardDone(store, id, Date.now()))
+      const syncError = await syncWorktreeCompletedAfterConfirm(nextStore, id, worktreeId)
       const snapshot = await publish(nextStore)
-      return { ok: true, message: '已确认完成', snapshot }
+      return {
+        ok: true,
+        message: syncError ? `已确认完成（Orca 原生状态同步失败：${syncError}）` : '已确认完成',
+        snapshot
+      }
     })
   )
 

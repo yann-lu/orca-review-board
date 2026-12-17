@@ -4,12 +4,14 @@ import {
   applyBotChatTitles,
   applyWorktreeHierarchy,
   bareSessionId,
+  buildWorktreeCompletedArgs,
   extractSessionIdFromPaneKey,
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
   isBotChatTitleCacheFresh,
   isOrcaWorkerPreamble,
+  normalizeWorktreeSelector,
   parseBotChatTitles,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
@@ -176,20 +178,152 @@ describe('review state machine', () => {
     assert.equal(counts.archived, 1)
   })
 
-  test('buildCards marks Bot home chats with botHome while ordinary sessions stay false', () => {
+  test('Bot home chats are excluded entirely while ordinary Bot and workspace sessions stay unchanged', () => {
     const sessions = [
-      session({ id: 'bot-home', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '常驻主聊天' }),
+      session({
+        id: 'bot-home',
+        botName: '个人学习助手',
+        workspace: '个人学习助手',
+        repo: 'Bots',
+        title: '主聊天',
+        rawState: 'done',
+        updatedAt: 2000,
+        lastAssistantMessage: '常驻主聊天'
+      }),
+      session({
+        id: 'bot-normal',
+        botName: '个人杂项助手',
+        workspace: '个人杂项助手',
+        repo: 'Bots',
+        title: '报表联动收尾',
+        rawState: 'done',
+        updatedAt: 2500,
+        lastAssistantMessage: '普通 Bot 对话'
+      }),
       session({ id: 'normal', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '普通会话' })
     ]
-    const homeSessions = [sessions[0], { ...sessions[0], id: 'bot-home-marked', isBotHomeChat: true }, sessions[1]]
+    const homeSessions = [{ ...sessions[0], id: 'bot-home-marked', isBotHomeChat: true }, sessions[1], sessions[2]]
     const rec = reconcileSessions(emptyStore(), homeSessions, { now: 3000, seedExistingDoneOnFirstRun: true })
-    const { cards, counts } = buildCards(rec.store, homeSessions, [])
+    const { cards, counts, workspaces } = buildCards(rec.store, homeSessions, [])
 
-    assert.equal(cards.find((c) => c.id === 'bot-home-marked')!.botHome, true)
-    assert.equal(cards.find((c) => c.id === 'bot-home')!.botHome, false)
-    assert.equal(cards.find((c) => c.id === 'normal')!.botHome, false)
-    // counts stay untouched: bot home cards still count as done internally.
-    assert.equal(counts.done, 3)
+    assert.equal(rec.store.records['bot-home-marked'], undefined)
+    assert.equal(rec.newlyInReview.some((s) => s.id === 'bot-home-marked'), false)
+    assert.equal(cards.some((c) => c.id === 'bot-home-marked'), false)
+    assert.equal(cards.find((c) => c.id === 'bot-normal')!.botName, '个人杂项助手')
+    assert.equal(cards.find((c) => c.id === 'normal')!.botName, undefined)
+    assert.equal(counts.done, 2)
+    assert.equal(workspaces.some((w) => w.name === '个人学习助手'), false)
+    assert.equal(workspaces.some((w) => w.name === '个人杂项助手'), true)
+  })
+
+  test('Bot home live sessions stay out of reconcile and persisted home records are purged', () => {
+    const home = session({
+      id: 'bot-home-old',
+      botName: '个人学习助手',
+      workspace: '个人学习助手',
+      repo: 'Bots',
+      title: '主聊天',
+      rawState: 'done',
+      updatedAt: 1500,
+      lastAssistantMessage: '旧主聊天回复'
+    })
+    const persistedHomeStore = markCardDone(emptyStore(), home, 1600)
+    assert.ok(persistedHomeStore.records['bot-home-old'])
+
+    const homeNow = {
+      ...home,
+      isBotHomeChat: true,
+      rawState: 'waiting' as const,
+      updatedAt: 2000,
+      lastAssistantMessage: '主聊天新回复'
+    }
+    const normal = session({ id: 'normal', rawState: 'done', updatedAt: 2500, lastAssistantMessage: '普通会话回复' })
+    const rec = reconcileSessions(persistedHomeStore, [homeNow, normal], {
+      now: 3000,
+      seedExistingDoneOnFirstRun: false
+    })
+    assert.equal(rec.store.records['bot-home-old'], undefined)
+    assert.equal(rec.newlyInReview.some((s) => s.id === 'bot-home-old'), false)
+    assert.equal(rec.store.records['normal'].bucket, 'review')
+
+    const archivedHome = { ...home, id: 'bot-home-archived', isBotHomeChat: true }
+    const archivedStore = archiveCard(markCardDone(emptyStore(), archivedHome, 1700), 'bot-home-archived', 1800)
+    assert.ok(archivedStore.records['bot-home-archived'].archivedAt)
+    const cleaned = reconcileSessions(archivedStore, [], { now: 20_000, seedExistingDoneOnFirstRun: true })
+    assert.equal(cleaned.store.records['bot-home-archived'], undefined)
+
+    // First-run bootstrap still records that Orca was reachable; a later ordinary reply enters review.
+    const onlyHomeFirstRun = reconcileSessions(emptyStore(), [{ ...home, isBotHomeChat: true }], {
+      now: 1000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(onlyHomeFirstRun.store.bootstrapped, true)
+    assert.deepEqual(onlyHomeFirstRun.store.records, {})
+    assert.equal(onlyHomeFirstRun.newlyInReview.length, 0)
+    const later = reconcileSessions(onlyHomeFirstRun.store, [normal], { now: 4000, seedExistingDoneOnFirstRun: true })
+    assert.equal(later.store.records['normal'].bucket, 'review')
+  })
+
+  test('buildCards propagates botName from live sessions and persisted snapshots', () => {
+    const liveBot = session({
+      id: 'bot-live',
+      botName: '旅智开发助手',
+      workspace: '旅智开发助手',
+      repo: 'Bots',
+      title: '报表联动',
+      rawState: 'done',
+      updatedAt: 2000,
+      lastAssistantMessage: '已回复'
+    })
+    const offlineBot = session({
+      id: 'bot-offline',
+      botName: '旅智排障助手',
+      workspace: 'customer-es-id',
+      repo: 'Bots',
+      title: '客户接口排查',
+      rawState: 'done',
+      updatedAt: 1500,
+      lastAssistantMessage: '已排查'
+    })
+    const ordinary = session({ id: 'ordinary', rawState: 'done', updatedAt: 1000, lastAssistantMessage: '普通回复' })
+    const init = reconcileSessions(emptyStore(), [liveBot, offlineBot, ordinary], {
+      now: 2000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const persistedOffline = markCardDone(init.store, offlineBot, 2100)
+
+    const { cards } = buildCards(persistedOffline, [liveBot, ordinary], [])
+    assert.equal(cards.find((c) => c.id === 'bot-live')!.botName, '旅智开发助手')
+    assert.equal(cards.find((c) => c.id === 'bot-offline')!.botName, '旅智排障助手')
+    assert.equal(cards.find((c) => c.id === 'ordinary')!.botName, undefined)
+  })
+
+  test('worktree selectors normalize folder and git worktrees for native completion sync', () => {
+    const folder = 'folder:18f54b63-3cb2-4b9d-9ee1-fa22bc5aec3c'
+    const git = '8f9b97ca-b3dc-43f0-ad52-f6f635a15230::/Users/luyan/workspace/workspace_2026/orca-review-board'
+    assert.equal(normalizeWorktreeSelector(folder), folder)
+    assert.equal(normalizeWorktreeSelector(git), `id:${git}`)
+    assert.deepEqual(buildWorktreeCompletedArgs(folder), [
+      'worktree',
+      'set',
+      '--worktree',
+      folder,
+      '--workspace-status',
+      'completed',
+      '--read',
+      '--json'
+    ])
+    assert.deepEqual(buildWorktreeCompletedArgs(git), [
+      'worktree',
+      'set',
+      '--worktree',
+      `id:${git}`,
+      '--workspace-status',
+      'completed',
+      '--read',
+      '--json'
+    ])
+    assert.equal(buildWorktreeCompletedArgs('   '), null)
   })
 
   test('archive survives repeated reconcile of an agent-reviewed done card and drops on its next reply', () => {
@@ -1884,7 +2018,7 @@ describe('offline persisted cards', () => {
     assert.equal(doneCards.cards[0].completedAt, 5000)
   })
 
-  test('offline bot home done cards still carry botHome so the panel excludes them', () => {
+  test('offline Bot home records are excluded from cards, counts, and workspaces', () => {
     const s = session({
       id: 'bot-gone',
       rawState: 'done',
@@ -1900,10 +2034,10 @@ describe('offline persisted cards', () => {
       s,
       3000
     )
-    const { cards } = buildCards(done, [], [])
-    assert.equal(cards.length, 1)
-    assert.equal(cards[0].botHome, true)
-    assert.equal(cards[0].title, '主聊天')
+    const { cards, counts, workspaces } = buildCards(done, [], [])
+    assert.equal(cards.length, 0)
+    assert.equal(counts.done, 0)
+    assert.equal(workspaces.length, 0)
   })
 
   test('hiddenWorkspaces still filter offline persisted cards', () => {

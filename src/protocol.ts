@@ -23,7 +23,7 @@ export interface LiveSession {
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
   activityTitle?: string
-  /** True when this session is a Bot's permanent home chat (cannot be closed in Orca, so it never belongs in 「最近完成」). */
+  /** True when this session is a Bot's permanent home chat (excluded entirely from the review board). */
   isBotHomeChat?: boolean
   /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
   prompt?: string
@@ -70,6 +70,8 @@ export interface ReviewCard {
   title: string
   replyPreview: string
   updatedAt: number
+  /** Bot name when this conversation belongs to an Orca Bot (omitted for ordinary workspace conversations). */
+  botName?: string
   /**
    * Epoch ms when this card's current turn/state began (Orca `stateStartedAt`), or null when unknown.
    * Stable for the whole turn — unlike `updatedAt`, which is a heartbeat flushed every few seconds.
@@ -77,7 +79,7 @@ export interface ReviewCard {
   stateStartedAt: number | null
   reviewSinceAt: number | null
   completedAt: number | null
-  /** True when this card belongs to a Bot's permanent home chat (hidden from 最近完成 / 已关闭 lists). */
+  /** True when this card belongs to a Bot's permanent home chat (never shown on the board). */
   botHome: boolean
   /** True when the user has permanently closed (archived) this completed card. */
   archived: boolean

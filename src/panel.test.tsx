@@ -221,7 +221,7 @@ test('filters cards by workspace selection inside the recent-completed block', a
   assert.deepEqual(panel.warnings, [])
 })
 
-test('Bot home chats are excluded from 最近完成 but still show in 待我审查 if they land there', async () => {
+test('Bot home chats are excluded from every board section', async () => {
   const base = sampleSnapshot(20)
   const botHomeDone = {
     ...base.cards[2],
@@ -235,8 +235,13 @@ test('Bot home chats are excluded from 最近完成 but still show in 待我审�
   }
   const snap: BoardSnapshot = {
     ...base,
-    cards: [base.cards[0], botHomeDone, base.cards[2]],
-    counts: { review: 1, working: 0, done: 2, archived: 0 }
+    cards: [
+      base.cards[0],
+      { ...botHomeDone, id: 'c-bot-home-review', bucket: 'review', completedAt: null, reviewSinceAt: 1796400090000 },
+      botHomeDone,
+      base.cards[2]
+    ],
+    counts: { review: 2, working: 0, done: 2, archived: 0 }
   }
   const host = mockHost({
     requests: {
@@ -250,15 +255,9 @@ test('Bot home chats are excluded from 最近完成 but still show in 待我审�
   assert.equal(panel.find({ text: /主聊天/ }), null)
   assert.ok(panel.find({ text: /最近完成/ }))
 
-  // Same card, now waiting for review: 待我审查 must still surface it (only 最近完成 is filtered).
-  panel?.unmount()
-  const reviewSnap: BoardSnapshot = {
-    ...snap,
-    cards: [base.cards[0], { ...botHomeDone, bucket: 'review', completedAt: null, reviewSinceAt: 1796400090000 }],
-    counts: { review: 2, working: 0, done: 0, archived: 0 }
-  }
-  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => reviewSnap } }) })
-  assert.ok(panel.find({ text: /主聊天/ }))
+  assert.equal(panel.find({ text: /个人杂项助手/ }), null)
+  // Header badge derives from filtered cards: only the ordinary review card counts.
+  assert.ok(panel.find({ text: /待审 1/ }))
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
@@ -428,6 +427,111 @@ test('card subtitle drops the duplicated workspace name when the title falls bac
   // Title is drawn once; the subtitle only carries the Agent, never `个人杂项助手 / Cursor`.
   assert.equal(panel.find({ text: /个人杂项助手 \/ Cursor/ }), null)
   assert.ok(panel.find({ text: /^Cursor$/ }))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('Bot cards show 来自 <Bot> once and keep workspace only when it differs from the Bot name', async () => {
+  const base = sampleSnapshot(20)
+  const botSameWorkspace = {
+    ...base.cards[0],
+    id: 'c-bot-review',
+    agent: 'claude',
+    workspace: '旅智开发助手',
+    title: '报表联动',
+    botName: '旅智开发助手'
+  }
+  const botOtherWorkspace = {
+    ...base.cards[1],
+    id: 'c-bot-working',
+    agent: 'claude',
+    workspace: 'customer-es-id',
+    title: '客户接口排查',
+    botName: '旅智开发助手'
+  }
+  const botDone = {
+    ...base.cards[2],
+    id: 'c-bot-done',
+    agent: 'claude',
+    workspace: '旅智开发助手',
+    title: '巡检验收',
+    botName: '旅智开发助手'
+  }
+  const botArchived = {
+    ...base.cards[2],
+    id: 'c-bot-archived',
+    agent: 'cursor',
+    workspace: '旅智开发助手',
+    title: '已关闭旧任务',
+    botName: '旅智开发助手',
+    archived: true,
+    archivedAt: 1796400060000
+  }
+  const ordinary = { ...base.cards[0], id: 'c-ordinary' }
+  const snap: BoardSnapshot = {
+    ...base,
+    cards: [botSameWorkspace, botOtherWorkspace, botDone, botArchived, ordinary],
+    counts: { review: 2, working: 1, done: 2, archived: 1 }
+  }
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => snap } }) })
+
+  const sameWorkspaceSubtitles = panel.findAll({ text: /^来自 旅智开发助手 \/ Claude$/ })
+  assert.equal(sameWorkspaceSubtitles.length, 2)
+  for (const node of sameWorkspaceSubtitles) {
+    assert.equal(node.props.truncate, true)
+  }
+  const otherWorkspaceSubtitle = panel.find({ text: /customer-es-id \/ 来自 旅智开发助手 \/ Claude/ })
+  assert.ok(otherWorkspaceSubtitle)
+  assert.equal(otherWorkspaceSubtitle!.props.truncate, true)
+  assert.equal(panel.find({ text: /旅智开发助手 \/ 来自 旅智开发助手/ }), null)
+  assert.ok(panel.find({ text: /^前端改版 \/ Antigravity$/ }))
+  const boardHighlights = panel.findAll({ text: '来自 旅智开发助手' })
+  assert.equal(boardHighlights.length, 3)
+  for (const node of boardHighlights) {
+    assert.equal(node.type, 'Text')
+    assert.equal(node.props.tone, 'accent')
+    assert.equal(node.props.weight, 'semibold')
+  }
+  const workspaceNodes = panel.findAll({ text: 'customer-es-id /' })
+  assert.equal(workspaceNodes.length, 1)
+  assert.equal(workspaceNodes[0].props.muted, true)
+  assert.equal(workspaceNodes[0].props.tone, undefined)
+  const agentNodes = panel.findAll({ text: '/ Claude' })
+  assert.ok(agentNodes.length > 0)
+  for (const node of agentNodes) {
+    assert.equal(node.props.muted, true)
+    assert.equal(node.props.tone, undefined)
+  }
+
+  await panel.press({ role: 'button', text: /已关闭 1 条/ })
+  assert.ok(panel.find({ text: /^来自 旅智开发助手 \/ Cursor$/ }))
+  const allHighlights = panel.findAll({ text: '来自 旅智开发助手' })
+  assert.equal(allHighlights.length, 4)
+  for (const node of allHighlights) {
+    assert.equal(node.props.tone, 'accent')
+    assert.equal(node.props.weight, 'semibold')
+  }
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('ordinary cards keep muted 工作区 / Agent subtitles without Bot highlighting', async () => {
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'board.get': () => sampleSnapshot() } }) })
+
+  const reviewSubtitle = panel.find({ text: '前端改版 / Antigravity' })
+  const workingSubtitle = panel.find({ text: /^后端接口服务 \/ Codex \/ 已运行 / })
+  const doneSubtitle = panel.find({ text: '运维脚本 / Claude' })
+
+  for (const subtitle of [reviewSubtitle, workingSubtitle, doneSubtitle]) {
+    assert.ok(subtitle)
+    assert.equal(subtitle!.props.muted, true)
+    assert.equal(subtitle!.props.tone, undefined)
+    assert.equal(subtitle!.props.weight, undefined)
+    assert.equal(subtitle!.props.truncate, undefined)
+  }
+  assert.equal(panel.findAll({ text: /^来自 / }).length, 0)
+
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })

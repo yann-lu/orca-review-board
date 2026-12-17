@@ -104,6 +104,7 @@ export default defineCheck({
               stateStartedAt: null,
               reviewSinceAt: now - 12 * 60 * 1000,
               completedAt: null,
+              botName: '旅智开发助手',
               botHome: false,
               archived: false,
               archivedAt: null
@@ -127,6 +128,7 @@ export default defineCheck({
               stateStartedAt: now - 12 * 60 * 1000,
               reviewSinceAt: null,
               completedAt: null,
+              botName: '旅智开发助手',
               botHome: false,
               archived: false,
               archivedAt: null
@@ -253,8 +255,8 @@ export default defineCheck({
           },
           cards: [
             {
-              // A Bot's permanent home chat completes constantly; it must not clutter 「最近完成」.
-              id: 's-bot-home',
+              // Ordinary Bot conversation: highlighted「来自 <Bot名>」without repeating its workspace.
+              id: 's-bot-chat',
               kind: 'chat',
               agent: 'cursor',
               rawState: 'done',
@@ -265,14 +267,15 @@ export default defineCheck({
               worktreeId: 'wt-bot',
               workspace: '个人杂项助手',
               repo: 'Bots',
-              paneKey: 'p-bot-home',
-              title: '主聊天',
-              replyPreview: '常驻主聊天已回复。',
+              paneKey: 'p-bot-chat',
+              title: '报表联动收尾',
+              replyPreview: '报表联动已改完，等你验收。',
               updatedAt: now - 30 * 1000,
               stateStartedAt: null,
               reviewSinceAt: null,
               completedAt: now - 20 * 1000,
-              botHome: true,
+              botName: '个人杂项助手',
+              botHome: false,
               archived: false,
               archivedAt: null
             },
@@ -319,6 +322,7 @@ export default defineCheck({
               stateStartedAt: null,
               reviewSinceAt: null,
               completedAt: now - 4 * 60 * 60 * 1000,
+              botName: '旅智开发助手',
               archived: true,
               archivedAt: now - 3 * 60 * 60 * 1000
             }
