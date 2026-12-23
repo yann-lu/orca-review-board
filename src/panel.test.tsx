@@ -573,3 +573,83 @@ test('working card falls back to updatedAt when stateStartedAt is missing', asyn
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])
 })
+
+test('移出看板 button calls card.remove and shows the removal notice', async () => {
+  const base = sampleSnapshot()
+  const snap: BoardSnapshot = {
+    ...base,
+    cards: [base.cards[0]],
+    workspaces: [base.workspaces[0]],
+    counts: { review: 1, working: 0, done: 0, archived: 0 }
+  }
+  let removedId: string | null = null
+  const host = mockHost({
+    requests: {
+      'board.get': () => snap,
+      'card.remove': (input: unknown) => {
+        const { id } = input as { id: string }
+        removedId = id
+        return {
+          ok: true,
+          message: '已移出看板',
+          snapshot: { ...snap, cards: [], counts: { review: 0, working: 0, done: 0, archived: 0 } }
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  // The panel explains the「后续关注」flow instead of command messages.
+  assert.ok(panel.find({ text: /后续关注/ }))
+  await panel.press({ role: 'button', text: /移出看板/ })
+  assert.equal(removedId, 'c-review')
+  assert.equal(panel.find({ text: /首页导航改版/ }), null)
+  assert.ok(panel.find({ text: /已移出看板/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('working card toggles 后续关注 via card.follow and reflects the persisted state', async () => {
+  const base = sampleSnapshot()
+  let followCalls: { id: string; followed: boolean }[] = []
+  const host = mockHost({
+    requests: {
+      'board.get': () => base,
+      'card.follow': (input: unknown) => {
+        const { id, followed } = input as { id: string; followed: boolean }
+        followCalls.push({ id, followed })
+        const snapshot: BoardSnapshot = {
+          ...base,
+          cards: base.cards.map((c) => (c.id === id ? { ...c, followed } : c))
+        }
+        return {
+          ok: true,
+          message: followed ? '已设为「后续关注」，跑完后将进入「待我审查」' : '已取消「后续关注」，跑完后不会进入「待我审查」',
+          snapshot
+        }
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+
+  assert.ok(panel.find({ role: 'button', text: /后续关注/ }))
+  await panel.press({ role: 'button', text: /后续关注/ })
+  assert.deepEqual(followCalls, [{ id: 'c-working', followed: true }])
+  assert.ok(panel.find({ role: 'button', text: /已关注/ }))
+  assert.ok(panel.find({ role: 'button', text: /取消关注/ }))
+  assert.ok(panel.find({ text: /跑完后将进入/ }))
+
+  await panel.press({ role: 'button', text: /取消关注/ })
+  assert.deepEqual(followCalls, [
+    { id: 'c-working', followed: true },
+    { id: 'c-working', followed: false }
+  ])
+  assert.ok(panel.find({ role: 'button', text: /后续关注/ }))
+  assert.ok(panel.find({ text: /跑完后不会进入/ }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})

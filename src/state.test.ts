@@ -23,6 +23,7 @@ import {
   buildCards,
   compactReply,
   emptyStore,
+  hashText,
   markCardDone,
   markCardWorking,
   markStoredCardDone,
@@ -31,6 +32,8 @@ import {
   reconcileSessions,
   reopenCardToReview,
   reopenStoredCardToReview,
+  setCardFollowed,
+  snapshotFromSession,
   STORAGE_SOFT_LIMIT_BYTES,
   storeSerializedByteLength,
   trimStoreForStorage,
@@ -38,6 +41,39 @@ import {
   type PersistedReviewStore,
   type StoredSessionRecord
 } from './state'
+
+/** Seeds every listed conversation as an already「后续关注」record, preserving legacy flows. */
+function followedStore(
+  sessions: LiveSession[],
+  now = 1000,
+  base: PersistedReviewStore = emptyStore(),
+  bucket: 'working' | 'done' | 'review' = 'working'
+): PersistedReviewStore {
+  const records: Record<string, StoredSessionRecord> = { ...base.records }
+  for (const s of sessions) {
+    if (s.isBotHomeChat || records[s.id]) continue
+    const replyHash = hashText(s.lastAssistantMessage)
+    records[s.id] = {
+      id: s.id,
+      bucket,
+      snapshot: snapshotFromSession({
+        ...s,
+        rawState: bucket === 'working' ? 'working' : 'done',
+        lastAssistantMessage: bucket === 'working' ? '' : s.lastAssistantMessage
+      }),
+      lastRawState: bucket === 'working' ? 'working' : 'done',
+      lastUpdatedAt: s.updatedAt,
+      lastReplyHash: replyHash,
+      reviewSinceAt: bucket === 'review' ? s.updatedAt : null,
+      completedAt: bucket === 'done' ? now : null,
+      completedTurnAt: bucket === 'done' ? s.updatedAt : null,
+      completedReplyHash: bucket === 'done' ? replyHash : null,
+      followed: true,
+      lastSeenAt: now
+    }
+  }
+  return { ...base, bootstrapped: true, delegationMigrationV3: true, records }
+}
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
   return {
@@ -57,7 +93,7 @@ function session(overrides: Partial<LiveSession> = {}): LiveSession {
 }
 
 describe('review state machine', () => {
-  test('first run seeds historical idle sessions into done while keeping working and waiting active', () => {
+  test('first run tracks running and waiting sessions while leaving unfollowed idle done chats off the board', () => {
     const res = reconcileSessions(
       emptyStore(),
       [
@@ -68,31 +104,46 @@ describe('review state machine', () => {
       { now: 500, seedExistingDoneOnFirstRun: true }
     )
     assert.equal(res.store.bootstrapped, true)
-    assert.equal(res.store.records['old-done'].bucket, 'done')
+    assert.equal(res.store.records['old-done'], undefined)
     assert.equal(res.store.records['active-work'].bucket, 'working')
+    assert.equal(res.store.records['active-work'].followed, false)
     assert.equal(res.store.records['needs-me'].bucket, 'review')
     assert.equal(res.newlyInReview.length, 0)
   })
 
-  test('working -> done automatically enters persistent review state and stays there across refreshes', () => {
+  test('working -> done enters review only after 后续关注 and stays there across refreshes', () => {
     const sWorking = session({ id: 'task-1', rawState: 'working', updatedAt: 1000, lastAssistantMessage: '' })
     const step1 = reconcileSessions(emptyStore(), [sWorking], { now: 1000, seedExistingDoneOnFirstRun: true })
     assert.equal(step1.store.records['task-1'].bucket, 'working')
+    assert.equal(step1.store.records['task-1'].followed, false)
 
+    // Unfollowed run finishes -> disappears completely (no record, no notification).
     const sReplied = session({ id: 'task-1', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '已完成初稿' })
-    const step2 = reconcileSessions(step1.store, [sReplied], { now: 2000, seedExistingDoneOnFirstRun: true })
+    const unfollowed = reconcileSessions(step1.store, [sReplied], { now: 2000, seedExistingDoneOnFirstRun: true })
+    assert.equal(unfollowed.store.records['task-1'], undefined)
+    assert.equal(unfollowed.newlyInReview.length, 0)
+
+    // A new run starts, user clicks「后续关注」-> finishing enters persistent review.
+    const sRun2 = session({ id: 'task-1', rawState: 'working', updatedAt: 2500, lastAssistantMessage: '' })
+    const rerun = reconcileSessions(unfollowed.store, [sRun2], { now: 2500, seedExistingDoneOnFirstRun: true })
+    assert.equal(rerun.store.records['task-1'].bucket, 'working')
+    assert.equal(rerun.store.records['task-1'].followed, false)
+    const followed = setCardFollowed(rerun.store, 'task-1', true, sRun2, 2600)
+    const sReplied2 = session({ id: 'task-1', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '已完成二稿' })
+    const step2 = reconcileSessions(followed, [sReplied2], { now: 3000, seedExistingDoneOnFirstRun: true })
     assert.equal(step2.store.records['task-1'].bucket, 'review')
+    assert.equal(step2.store.records['task-1'].followed, true)
     assert.equal(step2.newlyInReview.length, 1)
 
     // Subsequent refreshes never auto-clear review.
-    const step3 = reconcileSessions(step2.store, [sReplied], { now: 9000, seedExistingDoneOnFirstRun: true })
+    const step3 = reconcileSessions(step2.store, [sReplied2], { now: 9000, seedExistingDoneOnFirstRun: true })
     assert.equal(step3.store.records['task-1'].bucket, 'review')
     assert.equal(step3.newlyInReview.length, 0)
   })
 
   test('manual done persists until a newer reply arrives or user reopens', () => {
     const s1 = session({ id: 'task-2', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '第一版回复' })
-    const seeded = reconcileSessions(emptyStore(), [s1], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const seeded = reconcileSessions(followedStore([s1], 1500), [s1], { now: 2000, seedExistingDoneOnFirstRun: false })
     assert.equal(seeded.store.records['task-2'].bucket, 'review')
 
     const doneStore = markCardDone(seeded.store, s1, 3000)
@@ -163,7 +214,10 @@ describe('review state machine', () => {
       session({ id: 'keep', rawState: 'done', updatedAt: 2000, lastAssistantMessage: '保留' }),
       session({ id: 'closed', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '关闭' })
     ]
-    const init = reconcileSessions(emptyStore(), sessions, { now: 3000, seedExistingDoneOnFirstRun: true })
+    const init = reconcileSessions(followedStore(sessions, 2500, emptyStore(), 'done'), sessions, {
+      now: 3000,
+      seedExistingDoneOnFirstRun: true
+    })
     const archivedStore = archiveCard(init.store, sessions[1], 4000)
     const { cards, counts } = buildCards(archivedStore, sessions, [])
 
@@ -203,7 +257,10 @@ describe('review state machine', () => {
       session({ id: 'normal', rawState: 'done', updatedAt: 3000, lastAssistantMessage: '普通会话' })
     ]
     const homeSessions = [{ ...sessions[0], id: 'bot-home-marked', isBotHomeChat: true }, sessions[1], sessions[2]]
-    const rec = reconcileSessions(emptyStore(), homeSessions, { now: 3000, seedExistingDoneOnFirstRun: true })
+    const rec = reconcileSessions(followedStore(homeSessions, 2500, emptyStore(), 'done'), homeSessions, {
+      now: 3000,
+      seedExistingDoneOnFirstRun: true
+    })
     const { cards, counts, workspaces } = buildCards(rec.store, homeSessions, [])
 
     assert.equal(rec.store.records['bot-home-marked'], undefined)
@@ -238,7 +295,7 @@ describe('review state machine', () => {
       lastAssistantMessage: '主聊天新回复'
     }
     const normal = session({ id: 'normal', rawState: 'done', updatedAt: 2500, lastAssistantMessage: '普通会话回复' })
-    const rec = reconcileSessions(persistedHomeStore, [homeNow, normal], {
+    const rec = reconcileSessions(followedStore([normal], 2000, persistedHomeStore), [homeNow, normal], {
       now: 3000,
       seedExistingDoneOnFirstRun: false
     })
@@ -260,7 +317,10 @@ describe('review state machine', () => {
     assert.equal(onlyHomeFirstRun.store.bootstrapped, true)
     assert.deepEqual(onlyHomeFirstRun.store.records, {})
     assert.equal(onlyHomeFirstRun.newlyInReview.length, 0)
-    const later = reconcileSessions(onlyHomeFirstRun.store, [normal], { now: 4000, seedExistingDoneOnFirstRun: true })
+    const later = reconcileSessions(followedStore([normal], 3500, onlyHomeFirstRun.store), [normal], {
+      now: 4000,
+      seedExistingDoneOnFirstRun: true
+    })
     assert.equal(later.store.records['normal'].bucket, 'review')
   })
 
@@ -286,7 +346,7 @@ describe('review state machine', () => {
       lastAssistantMessage: '已排查'
     })
     const ordinary = session({ id: 'ordinary', rawState: 'done', updatedAt: 1000, lastAssistantMessage: '普通回复' })
-    const init = reconcileSessions(emptyStore(), [liveBot, offlineBot, ordinary], {
+    const init = reconcileSessions(followedStore([liveBot, offlineBot, ordinary], 1500), [liveBot, offlineBot, ordinary], {
       now: 2000,
       seedExistingDoneOnFirstRun: true
     })
@@ -366,7 +426,7 @@ describe('review state machine', () => {
       session({ id: 'b', workspace: '前端改版', rawState: 'blocked', updatedAt: 1000 }),
       session({ id: 'c', workspace: '归档项目', rawState: 'done', updatedAt: 9000 })
     ]
-    const rec = reconcileSessions(emptyStore(), sessions, { now: 9000, seedExistingDoneOnFirstRun: false })
+    const rec = reconcileSessions(followedStore(sessions, 8000), sessions, { now: 9000, seedExistingDoneOnFirstRun: false })
     const { cards, counts } = buildCards(rec.store, sessions, parseHiddenWorkspaces('归档项目，其他'))
     assert.equal(cards.length, 2)
     assert.equal(cards[0].id, 'b')
@@ -400,7 +460,7 @@ describe('review state machine', () => {
       seedExistingDoneOnFirstRun: true
     })
     assert.equal(hydrated.store.bootstrapped, true)
-    assert.equal(hydrated.store.records['old-1'].bucket, 'done')
+    assert.equal(hydrated.store.records['old-1'], undefined)
     assert.equal(hydrated.newlyInReview.length, 0)
   })
 
@@ -422,6 +482,127 @@ describe('review state machine', () => {
     const afterExpiry = reconcileSessions(workingStore, [s1], { now: 30_000, seedExistingDoneOnFirstRun: true })
     assert.equal(afterExpiry.store.records['task-exp'].bucket, 'review')
     assert.equal(afterExpiry.newlyInReview.length, 0)
+  })
+
+  test('all running conversations appear automatically; Bot home excluded and unfollowed finished chats vanish', () => {
+    const running = session({
+      id: 'auto-run',
+      rawState: 'working',
+      updatedAt: 1000,
+      stateStartedAt: 900,
+      lastAssistantMessage: ''
+    })
+    const home = session({
+      id: 'auto-home',
+      rawState: 'working',
+      isBotHomeChat: true,
+      botName: '助手',
+      workspace: '助手',
+      repo: 'Bots',
+      updatedAt: 1000
+    })
+    const step1 = reconcileSessions(emptyStore(), [running, home], {
+      now: 1000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(step1.store.records['auto-home'], undefined)
+    assert.equal(step1.store.records['auto-run'].bucket, 'working')
+    assert.equal(step1.store.records['auto-run'].followed, false)
+    const cards1 = buildCards(step1.store, [running, home], [])
+    assert.deepEqual(
+      cards1.cards.map((c) => c.id),
+      ['auto-run']
+    )
+    assert.equal(cards1.cards[0].bucket, 'working')
+    assert.equal(cards1.cards[0].followed, false)
+    assert.equal(cards1.counts.working, 1)
+
+    // Finishing without clicking「后续关注」removes the conversation everywhere (including 最近完成/已关闭).
+    const finished = session({
+      ...running,
+      rawState: 'done',
+      updatedAt: 2000,
+      lastAssistantMessage: '已完成但未关注'
+    })
+    const step2 = reconcileSessions(step1.store, [finished, home], {
+      now: 2000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(step2.store.records['auto-run'], undefined)
+    assert.equal(step2.newlyInReview.length, 0)
+    const cards2 = buildCards(step2.store, [finished, home], [])
+    assert.equal(cards2.cards.length, 0)
+    assert.equal(cards2.counts.done, 0)
+    assert.equal(cards2.counts.archived, 0)
+  })
+
+  test('后续关注 flag survives child tasks, blocked/waiting flapping, and storage round-trips', () => {
+    const running = session({
+      id: 'follow-1',
+      rawState: 'working',
+      stateStartedAt: 1000,
+      updatedAt: 1000,
+      lastAssistantMessage: ''
+    })
+    const step0 = reconcileSessions(emptyStore(), [running], { now: 1000, seedExistingDoneOnFirstRun: true })
+    let store = setCardFollowed(step0.store, 'follow-1', true, running, 1100)
+    assert.equal(store.records['follow-1'].followed, true)
+
+    // Child worker still running while coordinator emits an interim reply -> stays working and keeps the flag.
+    const withChild = session({
+      ...running,
+      rawState: 'done',
+      activeChildCount: 2,
+      updatedAt: 2000,
+      lastAssistantMessage: '子任务进行中'
+    })
+    store = reconcileSessions(store, [withChild], { now: 2000, seedExistingDoneOnFirstRun: true }).store
+    assert.equal(store.records['follow-1'].bucket, 'working')
+    assert.equal(store.records['follow-1'].followed, true)
+
+    // Blocked/waiting flapping carries the flag too.
+    const blocked = session({ ...running, rawState: 'blocked', updatedAt: 2500 })
+    store = reconcileSessions(store, [blocked], { now: 2500, seedExistingDoneOnFirstRun: true }).store
+    assert.equal(store.records['follow-1'].bucket, 'review')
+    assert.equal(store.records['follow-1'].followed, true)
+    const workingAgain = session({ ...running, rawState: 'working', updatedAt: 3000, stateStartedAt: 3000 })
+    store = reconcileSessions(store, [workingAgain], { now: 3000, seedExistingDoneOnFirstRun: true }).store
+    assert.equal(store.records['follow-1'].bucket, 'working')
+    assert.equal(store.records['follow-1'].followed, true)
+
+    // Persisted storage round-trip keeps the flag.
+    const normalized = normalizeStore(JSON.parse(JSON.stringify(store)))
+    assert.equal(normalized.records['follow-1'].followed, true)
+
+    const finalDone = session({
+      ...workingAgain,
+      rawState: 'done',
+      activeChildCount: 0,
+      updatedAt: 4000,
+      lastAssistantMessage: '最终总结'
+    })
+    const res = reconcileSessions(normalized, [finalDone], { now: 4000, seedExistingDoneOnFirstRun: true })
+    assert.equal(res.store.records['follow-1'].bucket, 'review')
+    assert.equal(res.store.records['follow-1'].followed, true)
+    assert.equal(res.newlyInReview.length, 1)
+  })
+
+  test('cancelling 后续关注 keeps the flag false across flapping and the finished run disappears', () => {
+    const running = session({ id: 'cancel-1', rawState: 'working', updatedAt: 1000, lastAssistantMessage: '' })
+    let store = reconcileSessions(emptyStore(), [running], { now: 1000, seedExistingDoneOnFirstRun: true }).store
+    store = setCardFollowed(store, 'cancel-1', true, running, 1100)
+    store = setCardFollowed(store, 'cancel-1', false, running, 1200)
+    assert.equal(store.records['cancel-1'].followed, false)
+
+    const withChild = session({ ...running, rawState: 'done', activeChildCount: 1, updatedAt: 2000 })
+    store = reconcileSessions(store, [withChild], { now: 2000, seedExistingDoneOnFirstRun: true }).store
+    assert.equal(store.records['cancel-1'].bucket, 'working')
+    assert.equal(store.records['cancel-1'].followed, false)
+
+    const finished = session({ ...running, rawState: 'done', updatedAt: 3000, lastAssistantMessage: '跑完了' })
+    const res = reconcileSessions(store, [finished], { now: 3000, seedExistingDoneOnFirstRun: true })
+    assert.equal(res.store.records['cancel-1'], undefined)
+    assert.equal(res.newlyInReview.length, 0)
   })
 
   test('formatSessionRef normalizes bare and prefixed session ids', () => {
@@ -456,7 +637,7 @@ describe('review state machine', () => {
       updatedAt: 2000,
       lastAssistantMessage: '模块 B 已交卷，继续等待模块 A 交卷。'
     })
-    const step1 = reconcileSessions(emptyStore(), [interimCoord], { now: 2000, seedExistingDoneOnFirstRun: false })
+    const step1 = reconcileSessions(followedStore([interimCoord], 1500), [interimCoord], { now: 2000, seedExistingDoneOnFirstRun: false })
     assert.equal(step1.store.records['coord-1'].bucket, 'working')
     assert.equal(step1.newlyInReview.length, 0)
 
@@ -626,7 +807,10 @@ describe('review state machine', () => {
     assert.equal(bot1.activeChildCount, 1)
     assert.equal(lead1.delegatedReviewerName, '总控助手')
 
-    const r1 = reconcileSessions(emptyStore(), step1Sessions, { now: 1_005_000, seedExistingDoneOnFirstRun: false })
+    const r1 = reconcileSessions(followedStore(step1Sessions, 1_000_000), step1Sessions, {
+      now: 1_005_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(r1.store.records[botId].bucket, 'working')
     assert.equal(r1.store.records[leadId].bucket, 'working')
 
@@ -757,7 +941,10 @@ describe('review state machine', () => {
         }
       ]
     )
-    const r1 = reconcileSessions(emptyStore(), delegatedDone, { now: 2_006_000, seedExistingDoneOnFirstRun: false })
+    const r1 = reconcileSessions(followedStore(delegatedDone, 2_000_000), delegatedDone, {
+      now: 2_006_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(r1.store.records[feId].bucket, 'done')
 
     // 2. Later, user directly types into 前端主控 -> working -> done MUST enter review!
@@ -850,7 +1037,10 @@ describe('review state machine', () => {
       ]
     )
 
-    const r = reconcileSessions(emptyStore(), sessions, { now: 3_110_000, seedExistingDoneOnFirstRun: false })
+    const r = reconcileSessions(followedStore(sessions, 3_000_000), sessions, {
+      now: 3_110_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(r.store.records[workerCoordId].bucket, 'done')
     assert.equal(r.store.records[topCoordId].bucket, 'review')
 
@@ -975,7 +1165,10 @@ describe('review state machine', () => {
     assert.equal(bot.lastOutgoingAgentReplyAt, undefined)
     assert.equal(bot.lastIncomingDelegationAt, undefined)
 
-    const res = reconcileSessions(emptyStore(), sessions, { now: 5_065_000, seedExistingDoneOnFirstRun: false })
+    const res = reconcileSessions(followedStore(sessions, 5_000_000), sessions, {
+      now: 5_065_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(res.store.records[botId].bucket, 'review')
     assert.equal(res.store.records[workerId].bucket, 'done')
   })
@@ -1005,7 +1198,10 @@ describe('review state machine', () => {
         }
       ]
     )
-    const r1 = reconcileSessions(emptyStore(), s1, { now: 6_010_000, seedExistingDoneOnFirstRun: true })
+    const r1 = reconcileSessions(followedStore(s1, 6_000_000), s1, {
+      now: 6_010_000,
+      seedExistingDoneOnFirstRun: true
+    })
     assert.equal(r1.store.records[feId].pendingHumanTurn, true)
 
     // 2. Mid-turn, 总控助手 injects a question via `run:run_fe` overwriting `prompt`, and 前端主控 replies status to 总控助手 while also answering user.
@@ -1174,7 +1370,7 @@ describe('review state machine', () => {
       seedExistingDoneOnFirstRun: true
     })
     assert.equal(r0.store.records['sub-1'].bucket, 'done')
-    assert.equal(r0.store.records['empty-1'].bucket, 'done')
+    assert.equal(r0.store.records['empty-1'], undefined)
     assert.equal(r0.newlyInReview.length, 0)
 
     // Manual reopen on hasLiveParent subordinate persists across refreshes!
@@ -1285,19 +1481,17 @@ describe('review state machine', () => {
     assert.equal(rw.promptMailFromRunId, 'run_sample01')
     assert.equal(pw.isDispatchedWorkerPrompt, true)
 
-    // Seed jitterDoneId as already done first, then bump updatedAt by +1ms with identical reply.
-    const baseStore = reconcileSessions(
-      { version: 1, bootstrapped: true, records: {} },
-      [enriched.find((s) => s.id === jitterDoneId)!],
-      { now, seedExistingDoneOnFirstRun: true }
-    ).store
+    // Seed jitterDoneId as an already-followed completed card, then bump updatedAt by +1ms with identical reply.
+    const jitterSession = enriched.find((s) => s.id === jitterDoneId)!
+    const baseStore = markCardDone({ version: 1, bootstrapped: true, delegationMigrationV3: true, records: {} }, jitterSession, now)
     assert.equal(baseStore.records[jitterDoneId].bucket, 'done')
 
     const jittered = enriched.map((s) => (s.id === jitterDoneId ? { ...s, updatedAt: s.updatedAt + 1 } : s))
     const res = reconcileSessions(baseStore, jittered, { now: now + 5000, seedExistingDoneOnFirstRun: true })
     assert.equal(res.store.records[runWorkerId].bucket, 'done')
     assert.equal(res.store.records[preambleWorkerId].bucket, 'done')
-    assert.equal(res.store.records[staleSleepingId].bucket, 'done')
+    // Unfollowed stale historical chats stay off the board entirely instead of resurrecting.
+    assert.equal(res.store.records[staleSleepingId], undefined)
     assert.equal(res.store.records[jitterDoneId].bucket, 'done')
     assert.equal(res.newlyInReview.length, 0)
   })
@@ -1395,7 +1589,10 @@ describe('review state machine', () => {
     assert.equal(sub1.activeChildCount, 1)
     assert.equal(bot1.activeChildCount, 1)
 
-    const r1 = reconcileSessions(emptyStore(), phase1, { now: 10_025_000, seedExistingDoneOnFirstRun: false })
+    const r1 = reconcileSessions(followedStore(phase1, 10_000_000), phase1, {
+      now: 10_025_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(r1.store.records[botId].bucket, 'working')
     assert.equal(r1.store.records[subCoordId].bucket, 'working')
     assert.equal(r1.store.records[leafWorkerId].bucket, 'working')
@@ -1627,7 +1824,10 @@ describe('review state machine', () => {
     assert.equal(hc.lastOutgoingAgentReplyAt, undefined)
     assert.equal(leaf.lastOutgoingAgentReplyAt, 11_079_000)
 
-    const res = reconcileSessions(emptyStore(), enriched, { now: 11_110_000, seedExistingDoneOnFirstRun: false })
+    const res = reconcileSessions(followedStore(enriched, 11_080_000), enriched, {
+      now: 11_110_000,
+      seedExistingDoneOnFirstRun: false
+    })
     assert.equal(res.store.records[humanCoordId].bucket, 'review')
     assert.equal(res.store.records[workerId].bucket, 'done')
     assert.equal(res.store.records[subLeafId].bucket, 'done')
@@ -1730,23 +1930,22 @@ describe('review state machine', () => {
 
     // Step 2: Even an `agent launch` session whose prompt had NO detectable callback text (so `pendingHumanTurn = true`)
     // is cleanly routed to `done` once it sends `status` to 总控助手 with NO mid-turn interleaved delegation!
-    const plainWorking = reconcileSessions(
-      r1.store,
-      [
-        session({
-          id: plainLaunchId,
-          paneKey: 'p-plain',
-          workspace: '后端接口服务',
-          title: '普通拉起委托任务',
-          rawState: 'working',
-          stateStartedAt: 12_100_000,
-          updatedAt: 12_100_000,
-          prompt: '帮我跑完这个实验并写报告'
-        })
-      ],
-      { now: 12_100_000, seedExistingDoneOnFirstRun: true }
-    ).store
-    assert.equal(plainWorking.records[plainLaunchId].pendingHumanTurn, true)
+    const plainRun = session({
+      id: plainLaunchId,
+      paneKey: 'p-plain',
+      workspace: '后端接口服务',
+      title: '普通拉起委托任务',
+      rawState: 'working',
+      stateStartedAt: 12_100_000,
+      updatedAt: 12_100_000,
+      prompt: '帮我跑完这个实验并写报告'
+    })
+    const plainWorkingBase = reconcileSessions(r1.store, [plainRun], {
+      now: 12_100_000,
+      seedExistingDoneOnFirstRun: true
+    }).store
+    assert.equal(plainWorkingBase.records[plainLaunchId].pendingHumanTurn, true)
+    const plainWorking = setCardFollowed(plainWorkingBase, plainLaunchId, true, plainRun, 12_100_000)
 
     const plainReported = applyWorktreeHierarchy(
       [
@@ -1942,6 +2141,32 @@ describe('storage size trim', () => {
     assert.ok(trimmed.records['keep-review'])
     // Oldest archived gone first once only archived done remain.
     assert.equal(trimmed.records['arch-a'], undefined)
+  })
+
+  test('trimStoreForStorage never drops working or followed records even when only they exceed the soft limit', () => {
+    const records: Record<string, StoredSessionRecord> = {}
+    for (let i = 0; i < 80; i += 1) {
+      const id = `run-${String(i).padStart(3, '0')}`
+      records[id] = {
+        ...slimRecord(id, 'working', i + 1),
+        followed: i % 2 === 0,
+        snapshot: {
+          ...slimRecord(id, 'working', i + 1).snapshot!,
+          replyPreview: 'y'.repeat(4_000)
+        }
+      }
+    }
+    const oversized: PersistedReviewStore = { version: 1, bootstrapped: true, records }
+    assert.ok(storeSerializedByteLength(oversized) > STORAGE_SOFT_LIMIT_BYTES)
+
+    const trimmed = trimStoreForStorage(oversized)
+    assert.ok(storeSerializedByteLength(trimmed) <= STORAGE_SOFT_LIMIT_BYTES)
+    // Every working/followed record survives; only their offline-unsupported snapshots may be stripped.
+    for (const id of Object.keys(records)) {
+      assert.ok(trimmed.records[id], `working record ${id} must survive trim`)
+    }
+    assert.equal(trimmed.records['run-000'].followed, true)
+    assert.equal(trimmed.records['run-001'].followed, false)
   })
 })
 
@@ -2334,8 +2559,12 @@ describe('stable card ordering', () => {
       session({ id: 'b-working', rawState: 'working', stateStartedAt: 5000, updatedAt: 5000, lastAssistantMessage: '' }),
       session({ id: 'c-review', rawState: 'done', stateStartedAt: null, updatedAt: 1000, lastAssistantMessage: '待审查回复' })
     ]
-    const rec = reconcileSessions(emptyStore(), sessions, { now: 9_000_000, seedExistingDoneOnFirstRun: false })
-    // `c-review` lands in review, `a-done` is seeded as done (bootstrap) and `b-working` keeps running.
+    const seeded = followedStore([sessions[0]], 8_999_999, emptyStore(), 'done')
+    const rec = reconcileSessions(followedStore([sessions[1], sessions[2]], 8_999_999, seeded), sessions, {
+      now: 9_000_000,
+      seedExistingDoneOnFirstRun: false
+    })
+    // `c-review` lands in review, `a-done` is an already-followed done record and `b-working` keeps running.
     const { cards } = buildCards(rec.store, sessions, [])
     assert.deepEqual(
       cards.map((c) => c.bucket),
@@ -2360,7 +2589,11 @@ describe('review block stability', () => {
       updatedAt: 3000,
       lastAssistantMessage: '第二份回复已经写好。'
     })
-    const step1 = reconcileSessions(emptyStore(), [firstDone, secondDone], { now: 3000, seedExistingDoneOnFirstRun: false })
+    const step1 = reconcileSessions(
+      followedStore([firstDone, secondDone], 1900, emptyStore(), 'review'),
+      [firstDone, secondDone],
+      { now: 3000, seedExistingDoneOnFirstRun: false }
+    )
     const firstCards = buildCards(step1.store, [firstDone, secondDone], []).cards
     assert.deepEqual(firstCards.map((c) => c.id), ['r-b', 'r-a'])
     const reviewSince = firstCards.map((c) => c.reviewSinceAt)

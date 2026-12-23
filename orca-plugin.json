@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "review-board",
   "name": "对话审查看板",
-  "version": "0.2.12",
-  "description": "把助手已回复的对话留在「待我审查」中间态，直到你回复或手动确认完成；支持按工作区筛选、快捷回复、底栏提醒，以及常驻的「最近完成」区块（可彻底关闭误点条目）。",
+  "version": "0.2.15",
+  "description": "所有正在运行的对话自动出现在「进行中」，点卡片上的「后续关注」后跑完才会进入「待我审查」，未关注的跑完后自动从看板消失；支持最近完成、彻底关闭/恢复、工作区筛选、快捷回复与底栏提醒。",
   "license": "MIT",
   "repository": "https://github.com/ahang008/orca-review-board",
   "engines": {
@@ -90,14 +90,14 @@
       {
         "key": "notifyOnReviewReady",
         "title": "进入待审查时桌面提醒",
-        "description": "当有对话回复完毕并自动进入「待我审查」时，弹出系统桌面通知。",
+        "description": "当点了「后续关注」的对话回复完毕并进入「待我审查」时，弹出系统桌面通知。",
         "type": "boolean",
         "default": false
       },
       {
         "key": "seedExistingDoneOnFirstRun",
         "title": "首次启用时将历史静默对话归为已完成",
-        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待我审查」。",
+        "description": "兼容旧版：首次启用时保留旧版本已收录的历史静默记录；新版新对话一律需点击「后续关注」才会进入「待我审查」。",
         "type": "boolean",
         "default": true
       },

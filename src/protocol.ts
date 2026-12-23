@@ -85,6 +85,8 @@ export interface ReviewCard {
   archived: boolean
   /** Epoch ms when the card was archived, or null when it is not archived. */
   archivedAt: number | null
+  /** True when「后续关注」was clicked for this conversation (working cards toggle it; persisted). */
+  followed?: boolean
 }
 
 export interface WorkspaceOption {
@@ -155,6 +157,14 @@ declare module 'orca' {
     }
     'card.unarchive': {
       input: { id: string }
+      output: ActionResult
+    }
+    'card.remove': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.follow': {
+      input: { id: string; followed: boolean }
       output: ActionResult
     }
     'card.reply': {

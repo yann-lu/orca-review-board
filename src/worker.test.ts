@@ -59,7 +59,7 @@ function makeMockCli(sessionsRef: { list: LiveSession[] }): OrcaCliAdapter & {
     completedWorktrees,
     completeWorktreeError: null,
     async listSessions() {
-      return [...sessionsRef.list]
+      return sessionsRef.list
     },
     async listBotChatTitles(botName: string): Promise<Map<string, BotChatTitleEntry>> {
       // The adapter contract: real titles are resolved inside the CLI adapter, so the worker never calls this.
@@ -142,7 +142,11 @@ test('worker transitions working -> review, supports complete/reopen/reply, and 
   assert.equal(snap1.counts.working, 1)
   assert.equal(snap1.counts.review, 0)
 
-  // Agent finishes reply -> automatically moves into persistent review.
+  // Mark 后续关注 while running so the finished reply enters persistent review.
+  const followS1 = await worker.request('card.follow', { id: 's1', followed: true })
+  assert.equal(followS1.ok, true)
+
+  // Agent finishes reply -> moves into persistent review.
   sessionsRef.list = [
     { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '首屏改版已就绪，请看。', updatedAt: 2000 }
   ]
@@ -234,6 +238,7 @@ test('a confirmed card survives closing the chat window, and offline archive/una
 
   const worker = await mountWorker(workerModule, { host: mockHost() })
   await worker.request('board.get', { refresh: true })
+  await worker.request('card.follow', { id: 's-gone', followed: true })
 
   sessionsRef.list = [
     { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '构建耗时已从 8 分钟降到 90 秒。', updatedAt: 2000 }
@@ -313,6 +318,7 @@ test('去查看 on a closed Bot chat reuses the Bot-chat focus path from the per
 
   const worker = await mountWorker(workerModule, { host: mockHost() })
   await worker.request('board.get', { refresh: true })
+  await worker.request('card.follow', { id: 'bot-closed', followed: true })
   sessionsRef.list = [
     { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '报表联动已改完。', updatedAt: 2000 }
   ]
@@ -586,7 +592,8 @@ test('transient listSessions failure on first run does not bootstrap empty store
         paneKey: 'p-old',
         title: '历史旧对话',
         lastAssistantMessage: '很久以前的回复',
-        updatedAt: 100
+        updatedAt: 100,
+        prompt: '很久以前的问题'
       }
     ]
   }
@@ -603,12 +610,13 @@ test('transient listSessions failure on first run does not bootstrap empty store
   const failedSnap = await worker.request('board.get', { refresh: true })
   assert.ok(failedSnap.error?.includes('Orca busy'))
 
-  // Next poll recovers -> first real snapshot still seeds historical done sessions into Done!
+  // Next poll recovers -> manual-follow mode does not flood historical chats that were never watched.
   shouldFail = false
   const recoveredSnap = await worker.request('board.get', { refresh: true })
   assert.equal(recoveredSnap.error, null)
   assert.equal(recoveredSnap.counts.review, 0)
-  assert.equal(recoveredSnap.counts.done, 1)
+  assert.equal(recoveredSnap.counts.done, 0)
+  assert.equal(recoveredSnap.cards.length, 0)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -620,7 +628,7 @@ test('card.open routes bot sessions directly through native focusBotChat without
         id: 'bot-101',
         kind: 'chat',
         agent: 'antigravity',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:bot-home',
         workspace: '总控助手',
         repo: 'Bots',
@@ -657,7 +665,7 @@ test('Bot chat cards use the real conversation title resolved by the CLI adapter
         id: 'd00112ae-7763-4d3f-afd5-43e1da0f4c63',
         kind: 'chat',
         agent: 'cursor',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:bot-home',
         workspace: '个人杂项助手',
         repo: 'Bots',
@@ -781,7 +789,7 @@ test('confirming a card syncs native completed status only once no other review/
         id: 'wt-shared-a',
         kind: 'chat',
         agent: 'claude',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'repo-1::/path/shared',
         workspace: '共享工作区',
         repo: 'repo-1',
@@ -794,7 +802,7 @@ test('confirming a card syncs native completed status only once no other review/
         id: 'wt-shared-b',
         kind: 'chat',
         agent: 'claude',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'repo-1::/path/shared',
         workspace: '共享工作区',
         repo: 'repo-1',
@@ -807,7 +815,7 @@ test('confirming a card syncs native completed status only once no other review/
         id: 'wt-folder-c',
         kind: 'chat',
         agent: 'cursor',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:other-wt',
         workspace: '另一工作区',
         repo: '',
@@ -850,7 +858,7 @@ test('native worktree sync failure never blocks confirming the card', async () =
         id: 'sync-fail',
         kind: 'chat',
         agent: 'codex',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:sync-wt',
         workspace: '同步失败测试',
         repo: '',
@@ -888,7 +896,7 @@ test('offline confirmation uses the persisted snapshot worktreeId for native sta
         id: 'offline-sync',
         kind: 'chat',
         agent: 'claude',
-        rawState: 'done',
+        rawState: 'working',
         worktreeId: 'folder:offline-wt',
         workspace: '离线同步',
         repo: '',
@@ -905,10 +913,179 @@ test('offline confirmation uses the persisted snapshot worktreeId for native sta
     host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
   })
   await worker.request('board.get', { refresh: true })
+  await worker.request('card.follow', { id: 'offline-sync', followed: true })
+  sessionsRef.list = [
+    { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '完成了', updatedAt: 3000 }
+  ]
+  await worker.request('board.get', { refresh: true })
   sessionsRef.list = []
+  await worker.request('board.get', { refresh: true })
   const res = await worker.request('card.complete', { id: 'offline-sync' })
   assert.equal(res.ok, true)
   assert.deepEqual(cli.completedWorktrees, ['folder:offline-wt'])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('running conversations appear automatically; only 后续关注 ones enter review while unfollowed ones vanish', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'run-plain',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'wt-plain',
+        workspace: '普通对话区',
+        repo: 'repo',
+        paneKey: 'pane-plain',
+        title: '普通运行对话',
+        lastAssistantMessage: '',
+        updatedAt: 1000,
+        stateStartedAt: 900
+      },
+      {
+        id: 'run-follow',
+        kind: 'chat',
+        agent: 'kimi',
+        rawState: 'working',
+        worktreeId: 'wt-follow',
+        workspace: '关注区',
+        repo: 'repo',
+        paneKey: 'pane-follow',
+        title: '要后续审查的对话',
+        lastAssistantMessage: '',
+        updatedAt: 1000,
+        stateStartedAt: 900
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+
+  // All running conversations appear in 进行中 without sending any chat command.
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.deepEqual(
+    snap1.cards.map((c) => c.id).sort(),
+    ['run-follow', 'run-plain']
+  )
+  assert.equal(snap1.counts.working, 2)
+  assert.equal(snap1.counts.review, 0)
+  assert.equal(snap1.cards.every((c) => c.followed === false), true)
+
+  // Click「后续关注」on run-follow only.
+  const followRes = await worker.request('card.follow', { id: 'run-follow', followed: true })
+  assert.equal(followRes.ok, true)
+  assert.equal(followRes.message, '已设为「后续关注」，跑完后将进入「待我审查」')
+  assert.equal(followRes.snapshot?.cards.find((c) => c.id === 'run-follow')?.followed, true)
+  assert.equal(followRes.snapshot?.cards.find((c) => c.id === 'run-plain')?.followed, false)
+
+  // Both finish: followed -> 待我审查, unfollowed -> quietly gone (not review/done/archived).
+  sessionsRef.list = sessionsRef.list.map((s) => ({
+    ...s,
+    rawState: 'done',
+    lastAssistantMessage: '回复完成',
+    updatedAt: 2000
+  }))
+  const snap2 = await worker.request('board.get', { refresh: true })
+  assert.deepEqual(
+    snap2.cards.map((c) => c.id),
+    ['run-follow']
+  )
+  assert.equal(snap2.cards[0].bucket, 'review')
+  assert.equal(snap2.counts.review, 1)
+  assert.equal(snap2.counts.done, 0)
+
+  // Unfollowed card's record is dropped from storage too, and repeated polls keep it gone.
+  const saved = worker.host.data().storage['review-store-v1'] as PersistedReviewStore
+  assert.equal(saved.records['run-plain'], undefined)
+  const snap3 = await worker.request('board.get', { refresh: true })
+  assert.deepEqual(
+    snap3.cards.map((c) => c.id),
+    ['run-follow']
+  )
+
+  // Confirming the followed card moves it to 最近完成 as before.
+  const doneRes = await worker.request('card.complete', { id: 'run-follow' })
+  assert.equal(doneRes.ok, true)
+  assert.equal(doneRes.snapshot?.counts.done, 1)
+  assert.equal(doneRes.snapshot?.counts.review, 0)
+
+  // Cancelling 后续关注 while running means a later finish vanishes too.
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      id: 'run-cancel',
+      rawState: 'working',
+      lastAssistantMessage: '',
+      updatedAt: 3000,
+      stateStartedAt: 3000
+    }
+  ]
+  const snap4 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap4.cards.find((c) => c.id === 'run-cancel')?.bucket, 'working')
+  await worker.request('card.follow', { id: 'run-cancel', followed: true })
+  const cancelRes = await worker.request('card.follow', { id: 'run-cancel', followed: false })
+  assert.equal(cancelRes.ok, true)
+  sessionsRef.list = [{ ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '完成了', updatedAt: 4000 }]
+  const snap5 = await worker.request('board.get', { refresh: true })
+  assert.deepEqual(snap5.cards.map((c) => c.id), ['run-follow'])
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('legacy auto-collected records stay on the board and can be removed without re-adding on normal prompts', async () => {
+  const now = Date.now()
+  const legacyRecord = {
+    id: 'legacy-card',
+    bucket: 'review',
+    lastRawState: 'done',
+    lastUpdatedAt: now - 60_000,
+    lastReplyHash: 'x',
+    reviewSinceAt: now - 60_000,
+    completedAt: null,
+    completedTurnAt: null,
+    completedReplyHash: null,
+    lastSeenAt: now - 30_000
+  }
+  const legacyStore = { version: 1, bootstrapped: true, records: { 'legacy-card': legacyRecord } }
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'legacy-card',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'wt-legacy',
+        workspace: '历史工作区',
+        repo: 'repo',
+        paneKey: 'pane-legacy',
+        title: '历史自动收录对话',
+        lastAssistantMessage: '旧回复',
+        updatedAt: now - 60_000,
+        prompt: '旧的普通问题',
+        stateStartedAt: now - 90_000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+  const host = mockHost({ storage: { 'review-store-v1': legacyStore } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.cards.find((c) => c.id === 'legacy-card')?.bucket, 'review')
+
+  const removeRes = await worker.request('card.remove', { id: 'legacy-card' })
+  assert.equal(removeRes.ok, true)
+  assert.equal(removeRes.snapshot?.cards.length, 0)
+  const snap2 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap2.cards.length, 0)
+  const saved = host.data().storage['review-store-v1'] as PersistedReviewStore
+  assert.equal(saved.records['legacy-card'], undefined)
+
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

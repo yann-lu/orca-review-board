@@ -226,6 +226,45 @@ async function handleUnarchive(id: string): Promise<void> {
   }
 }
 
+async function handleRemove(id: string): Promise<void> {
+  setBusy(id, true)
+  try {
+    const res = await plugin.request('card.remove', { id })
+    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.ok) {
+      set(notice, { tone: 'success', text: res.message || '已移出看板' })
+    } else {
+      set(notice, { tone: 'danger', text: res.message || '移出看板失败' })
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `移出看板失败：${(err as Error).message}` })
+  } finally {
+    setBusy(id, false)
+  }
+}
+
+async function handleFollow(id: string, followed: boolean): Promise<void> {
+  setBusy(id, true)
+  try {
+    const res = await plugin.request('card.follow', { id, followed })
+    if (res.snapshot) applySnapshot(res.snapshot)
+    if (res.ok) {
+      set(notice, {
+        tone: 'success',
+        text:
+          res.message ||
+          (followed ? '已设为「后续关注」，跑完后将进入「待我审查」' : '已取消「后续关注」')
+      })
+    } else {
+      set(notice, { tone: 'danger', text: res.message || '设置后续关注失败' })
+    }
+  } catch (err) {
+    set(notice, { tone: 'danger', text: `设置后续关注失败：${(err as Error).message}` })
+  } finally {
+    setBusy(id, false)
+  }
+}
+
 async function handleOpen(id: string): Promise<void> {
   setBusy(id, true)
   try {
@@ -409,6 +448,15 @@ function ReviewCardView({
             {isExpanded ? '收起摘要' : '看全文'}
           </Button>
         ) : null}
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={isBusy}
+          tooltip="仅从看板移除这条记录"
+          onPress={() => handleRemove(card.id)}
+        >
+          移出看板
+        </Button>
       </Row>
 
       {isReplying ? (
@@ -473,9 +521,35 @@ function WorkingCardView({ card }: { card: ReviewCard }) {
         <Box grow shrink minWidth={0}>
           <CardSubtitle card={card} runningAt={startedAt > 0 ? startedAt : undefined} />
         </Box>
-        <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
-          去查看
-        </Button>
+        <Box direction="row" gap="xs" align="center" shrink={false} wrap>
+          <Button
+            size="xs"
+            tone={card.followed ? 'success' : 'accent'}
+            variant={card.followed ? 'outline' : 'solid'}
+            icon={card.followed ? 'check' : 'bell'}
+            disabled={isBusy}
+            tooltip={
+              card.followed
+                ? '已关注：跑完后会进入「待我审查」，点击可取消关注'
+                : '点击「后续关注」：跑完后会进入「待我审查」'
+            }
+            onPress={() => handleFollow(card.id, card.followed !== true)}
+          >
+            {card.followed ? '已关注 · 取消关注' : '后续关注'}
+          </Button>
+          <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
+            去查看
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={isBusy}
+            tooltip="仅从看板移除这条记录"
+            onPress={() => handleRemove(card.id)}
+          >
+            移出看板
+          </Button>
+        </Box>
       </Row>
     </Box>
   )
@@ -486,18 +560,27 @@ function RecentCompletedRow({ card }: { card: ReviewCard }) {
   const completedAt = card.completedAt ?? card.updatedAt
   return (
     <Box direction="column" gap="xs" padding="sm" border radius="md">
-      <Row justify="between" align="center" gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
         <Box grow shrink minWidth={0}>
           <Text weight="medium" truncate>
             {card.title}
           </Text>
         </Box>
-        <Box direction="row" gap="xs" align="center" shrink={false}>
+        <Box direction="row" gap="xs" align="center" shrink={false} wrap>
           <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>
             移回待审
           </Button>
           <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleArchive(card.id)}>
             彻底关闭
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={isBusy}
+            tooltip="仅从看板移除这条记录"
+            onPress={() => handleRemove(card.id)}
+          >
+            移出看板
           </Button>
           <Button
             size="xs"
@@ -536,7 +619,16 @@ function ArchivedRow({ card }: { card: ReviewCard }) {
           <CardSubtitle card={card} />
         ) : null}
       </Box>
-      <Box direction="row" shrink={false}>
+      <Box direction="row" shrink={false} gap="xs">
+        <Button
+          size="xs"
+          variant="ghost"
+          disabled={isBusy}
+          tooltip="仅从看板移除这条记录"
+          onPress={() => handleRemove(card.id)}
+        >
+          移出看板
+        </Button>
         <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleUnarchive(card.id)}>
           恢复
         </Button>
@@ -688,6 +780,10 @@ export default function Panel() {
           }}
         />
 
+        <Text size="xs" muted>
+          正在运行的对话会自动出现在「进行中」；点击卡片上的「后续关注」后，跑完才会进入「待我审查」，未关注的跑完后自动从看板消失。
+        </Text>
+
         {data.error ? (
           <Callout tone="danger" title="同步受阻" icon="error">
             <Text size="xs">{data.error}</Text>
@@ -710,7 +806,7 @@ export default function Panel() {
 
           {workingCards.length === 0 ? (
             <Text size="xs" muted>
-              当前没有正在运行的对话。
+              当前没有正在运行的对话；新开始的运行会自动出现在这里。
             </Text>
           ) : (
             <Stack gap="xs">
@@ -733,7 +829,7 @@ export default function Panel() {
               description={
                 effectiveWorkspace && data.counts.review > 0
                   ? `其他工作区还有 ${data.counts.review} 条待审查对话。`
-                  : '助手回复后会自动停在这里，直到你回复或手动点「确认完成」。'
+                  : '在有对话跑完前，先到「进行中」卡片上点「后续关注」，它跑完后就会出现在这里等待审查。'
               }
             >
               {effectiveWorkspace && data.counts.review > 0 ? (

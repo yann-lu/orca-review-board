@@ -55,6 +55,12 @@ export interface StoredSessionRecord {
   manualReopenAt?: number | null
   /** Epoch ms when the user permanently closed (archived) this completed card; cleared on any return to review. */
   archivedAt?: number | null
+  /**
+   * True when the user clicked「后续关注」on a working card (persisted across polls, restarts, child
+   * tasks, and state flapping). Legacy records written before 0.2.15 omitted this field and are
+   * treated as followed so already-tracked conversations keep working across the upgrade.
+   */
+  followed?: boolean
   lastSeenAt: number
 }
 
@@ -132,6 +138,17 @@ export function trimStoreForStorage(
   while (storeSerializedByteLength(build()) > maxBytes) {
     if (!dropOldestMatching((r) => r.bucket === 'done')) break
   }
+  // All done records are gone but the store is still oversized. Never drop working/review records:
+  // `working` snapshots are never drawn offline (the live session supplies display fields), so strip
+  // them to reclaim space while keeping the records themselves and their「后续关注」flags.
+  if (storeSerializedByteLength(build()) > maxBytes) {
+    for (const rec of Object.values(records)) {
+      if (rec.bucket !== 'working' || !rec.snapshot) continue
+      const { snapshot: _dropped, ...rest } = rec
+      records[rec.id] = rest
+      if (storeSerializedByteLength(build()) <= maxBytes) break
+    }
+  }
 
   return build()
 }
@@ -193,7 +210,7 @@ function readSnapshot(raw: unknown): SessionDisplaySnapshot | null {
  */
 function normalizeRecord(key: string, raw: unknown): StoredSessionRecord | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const { snapshot: rawSnapshot, ...rest } = raw as Record<string, unknown>
+  const { snapshot: rawSnapshot, followed: rawFollowed, ...rest } = raw as Record<string, unknown>
   // The store is keyed by session id; the key stays authoritative if a hand-edited record disagrees.
   const id = key || (typeof rest.id === 'string' ? rest.id.trim() : '')
   if (!id) return null
@@ -206,6 +223,7 @@ function normalizeRecord(key: string, raw: unknown): StoredSessionRecord | null 
     id,
     bucket,
     lastSeenAt,
+    ...(typeof rawFollowed === 'boolean' ? { followed: rawFollowed } : {}),
     ...(snapshot ? { snapshot } : {})
   }
 }
@@ -254,6 +272,11 @@ export function normalizeStore(raw: unknown): PersistedReviewStore {
     ...(v.delegationMigrationV3 ? { delegationMigrationV3: true } : {}),
     records
   }
+}
+
+/** Legacy records (pre-0.2.15, no `followed` field) were explicitly tracked, so default them to followed. */
+export function isFollowedRecord(record: Pick<StoredSessionRecord, 'followed'> | undefined): boolean {
+  return record ? record.followed !== false : false
 }
 
 /** Deterministic lightweight hash to detect a new assistant reply even if timestamps match or are absent. */
@@ -335,7 +358,8 @@ function hasNewerReply(
 
 export interface ReconcileOptions {
   now: number
-  seedExistingDoneOnFirstRun: boolean
+  /** Kept for backwards compatibility with persisted settings; new conversations need「后续关注」. */
+  seedExistingDoneOnFirstRun?: boolean
 }
 
 export interface ReconcileResult {
@@ -582,7 +606,10 @@ export function reconcileSessions(
       agentDelegatedPromptHash,
       manualReopenAt
     }
-    let record: StoredSessionRecord
+    let record: StoredSessionRecord | null = null
+    // Legacy records without the `followed` field were explicitly tracked before 0.2.15; treat them as followed.
+    // Brand-new running conversations start unfollowed and only enter 待我审查 after clicking「后续关注」.
+    const followed = old ? old.followed !== false : false
 
     // Rule A: Blocked / waiting always needs human attention immediately (even on a subordinate/delegated session).
     if (s.rawState === 'blocked' || s.rawState === 'waiting') {
@@ -599,6 +626,7 @@ export function reconcileSessions(
         completedReplyHash: null,
         ...clearPendingFields(),
         ...promptMeta,
+        followed,
         lastSeenAt: options.now
       }
       if (enteredReview && !isFirstRun) newlyInReview.push(s)
@@ -628,6 +656,7 @@ export function reconcileSessions(
         childrenClearedAt: null,
         archivedAt: null,
         ...promptMeta,
+        followed,
         lastSeenAt: options.now
       }
       nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
@@ -657,6 +686,7 @@ export function reconcileSessions(
         ...clearPendingFields(),
         ...promptMeta,
         pendingHumanTurn: false,
+        followed,
         ...(keepArchived ? { archivedAt: old?.archivedAt ?? null } : {}),
         lastSeenAt: options.now
       }
@@ -665,47 +695,14 @@ export function reconcileSessions(
     }
 
     if (!old) {
-      // Seed quietly into `done` when:
-      // - Initial bootstrap on first run (`isFirstRun && seedExistingDoneOnFirstRun`)
-      // - Brand-new empty chat/terminal with no assistant reply yet
-      // - A sleeping historical chat (>10 min old) that just reappeared in Orca's list when user opened an old workspace
-      const isStaleHistoricalRediscovery =
-        options.seedExistingDoneOnFirstRun && s.updatedAt > 0 && options.now - s.updatedAt > STALE_DISCOVERY_MS
-      if ((isFirstRun && options.seedExistingDoneOnFirstRun) || s.lastAssistantMessage.trim() === '' || isStaleHistoricalRediscovery) {
-        record = {
-          id: s.id,
-          bucket: 'done',
-          lastRawState: 'done',
-          lastUpdatedAt: s.updatedAt,
-          lastReplyHash: replyHash,
-          reviewSinceAt: null,
-          completedAt: s.updatedAt > 0 ? s.updatedAt : options.now,
-          completedTurnAt: s.updatedAt,
-          completedReplyHash: replyHash,
-          ...clearPendingFields(),
-          ...promptMeta,
-          pendingHumanTurn: false,
-          lastSeenAt: options.now
-        }
-      } else {
-        record = {
-          id: s.id,
-          bucket: 'review',
-          lastRawState: 'done',
-          lastUpdatedAt: s.updatedAt,
-          lastReplyHash: replyHash,
-          reviewSinceAt: s.updatedAt > 0 ? s.updatedAt : options.now,
-          completedAt: null,
-          completedTurnAt: null,
-          completedReplyHash: null,
-          ...clearPendingFields(),
-          ...promptMeta,
-          lastSeenAt: options.now
-        }
-        if (!isFirstRun) newlyInReview.push(s)
-      }
-    } else if (old.bucket === 'done') {
+      // A finished conversation that was never followed (no record / never clicked「后续关注」) stays
+      // off the board entirely: no 待我审查, no 最近完成, no 已关闭 entry.
+      continue
+    }
+
+    if (old.bucket === 'done') {
       if (hasNewerReply(s, replyHash, old.completedTurnAt, old.completedReplyHash, promptChanged)) {
+        if (!followed) continue
         record = {
           ...old,
           bucket: 'review',
@@ -718,6 +715,7 @@ export function reconcileSessions(
           completedReplyHash: null,
           ...clearPendingFields(),
           ...promptMeta,
+          followed: true,
           lastSeenAt: options.now
         }
         newlyInReview.push(s)
@@ -820,7 +818,8 @@ export function reconcileSessions(
           }
         }
       } else {
-        // Real transition from working -> done (with zero active children): enter persistent review state!
+        // Real transition from working -> done (with zero active children): enters persistent review state
+        // ONLY if the user followed it (clicked「后续关注」). Unfollowed runs vanish quietly below.
         record = {
           ...old,
           bucket: 'review',
@@ -853,6 +852,13 @@ export function reconcileSessions(
       }
     }
 
+    if (!record) continue
+    if (old.bucket === 'working' && !followed && record.bucket === 'review') {
+      // An unfollowed run finished: drop its working record so it disappears without clutter or notifications.
+      const notifyIdx = newlyInReview.findIndex((x) => x.id === s.id)
+      if (notifyIdx >= 0) newlyInReview.splice(notifyIdx, 1)
+      continue
+    }
     nextRecords[s.id] = { ...record, snapshot: snapshotFromSession(s) }
   }
 
@@ -900,6 +906,7 @@ export function markCardDone(
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
     pendingHumanTurn: false,
     manualReopenAt: null,
+    followed: true,
     lastSeenAt: now
   }
   return {
@@ -940,6 +947,7 @@ export function markStoredCardDone(
         ...clearPendingFields(),
         pendingHumanTurn: false,
         manualReopenAt: null,
+        followed: true,
         lastSeenAt: now
       }
     }
@@ -970,6 +978,7 @@ export function reopenCardToReview(
     lastHumanPromptAt: now,
     pendingHumanTurn: true,
     manualReopenAt: now,
+    followed: true,
     lastSeenAt: now
   }
   return {
@@ -1012,6 +1021,7 @@ export function reopenStoredCardToReview(
         lastHumanPromptAt: now,
         pendingHumanTurn: true,
         manualReopenAt: now,
+        followed: true,
         lastSeenAt: now
       }
     }
@@ -1112,6 +1122,7 @@ export function markCardWorking(
     pendingHumanTurn: true,
     agentDelegatedPromptHash: null,
     manualReopenAt: null,
+    followed: true,
     lastSeenAt: now
   }
   return {
@@ -1122,6 +1133,86 @@ export function markCardWorking(
       [originalSession.id]: existing ? { ...existing, ...nextRecord } : nextRecord
     }
   }
+}
+
+/**
+ * Sets the「后续关注」flag on a working conversation. Persisted so the flag survives polls,
+ * restarts, child tasks, and state flapping; only followed conversations enter 待我审查 when done.
+ */
+export function setCardFollowed(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  followed: boolean,
+  session: LiveSession | undefined,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[sessionId]
+  if (!existing) {
+    if (!session) return prev
+    const activeChildren = session.activeChildCount ?? 0
+    const isRunning = session.rawState === 'working' || activeChildren > 0
+    if (!isRunning) return prev
+    const waitingOnly = session.rawState !== 'working' && activeChildren > 0
+    const replyHash = hashText(session.lastAssistantMessage)
+    const nextRecord: StoredSessionRecord = {
+      id: session.id,
+      bucket: 'working',
+      snapshot: snapshotFromSession(session),
+      lastRawState: session.rawState,
+      lastUpdatedAt: session.updatedAt,
+      lastReplyHash: replyHash,
+      reviewSinceAt: null,
+      completedAt: null,
+      completedTurnAt: null,
+      completedReplyHash: null,
+      pendingReplyAt: null,
+      pendingBaseUpdatedAt: null,
+      pendingBaseReplyHash: null,
+      waitingForChildren: waitingOnly,
+      waitingChildrenBaseUpdatedAt: waitingOnly ? session.updatedAt : null,
+      waitingChildrenBaseReplyHash: waitingOnly ? replyHash : null,
+      childrenClearedAt: null,
+      archivedAt: null,
+      followed,
+      lastSeenAt: now
+    }
+    return {
+      ...prev,
+      bootstrapped: true,
+      records: { ...prev.records, [session.id]: nextRecord }
+    }
+  }
+  return {
+    ...prev,
+    bootstrapped: true,
+    records: {
+      ...prev.records,
+      [sessionId]: {
+        ...existing,
+        ...(session ? { snapshot: snapshotFromSession(session) } : {}),
+        followed,
+        lastSeenAt: now
+      }
+    }
+  }
+}
+
+/**
+ * Removes a card from the board without touching Orca native conversation state. A still-running
+ * conversation may reappear in「进行中」on the next poll (all running conversations are shown);
+ * a finished unfollowed one simply stays gone.
+ */
+export function removeCardFromBoard(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  if (!prev.records[sessionId]) return prev
+  const records: Record<string, StoredSessionRecord> = { ...prev.records }
+  delete records[sessionId]
+  return { ...prev, bootstrapped: true, records }
 }
 
 const BUCKET_RANK: Record<ReviewBucket, number> = { review: 0, working: 1, done: 2 }
@@ -1184,12 +1275,12 @@ export function buildCards(
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
     const rec = store.records[s.id]
     const activeChildCount = s.activeChildCount ?? 0
-    const bucket: ReviewBucket = rec
-      ? rec.bucket
-      : s.rawState === 'working' || activeChildCount > 0
-        ? 'working'
-        : 'review'
     const needsDecision = s.rawState === 'blocked' || s.rawState === 'waiting'
+    const isRunning = s.rawState === 'working' || activeChildCount > 0
+    if (!rec && !isRunning && !needsDecision) continue
+    // Agent-reviewed / unfollowed bookkeeping records stay out of 最近完成 and 已关闭.
+    if (rec && rec.followed === false && rec.bucket === 'done' && !isRunning && !needsDecision) continue
+    const bucket: ReviewBucket = rec ? rec.bucket : needsDecision ? 'review' : 'working'
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
@@ -1217,7 +1308,8 @@ export function buildCards(
       completedAt: rec?.completedAt ?? null,
       botHome: Boolean(s.isBotHomeChat),
       archived: Boolean(rec?.archivedAt),
-      archivedAt: rec?.archivedAt ?? null
+      archivedAt: rec?.archivedAt ?? null,
+      followed: rec ? rec.followed !== false : false
     })
     recordWorkspace(s.workspace, s.repo, bucket)
   }
@@ -1235,6 +1327,8 @@ export function buildCards(
     if (homeLiveIds.has(rec.id) || homeLiveIds.has(rec.id.toLowerCase())) continue
     // A `working` record whose session vanished must not pose as a live run: nothing is running.
     if (rec.bucket === 'working') continue
+    // Unfollowed bookkeeping records never surface as completed/archived cards.
+    if (rec.followed === false && rec.bucket === 'done') continue
     // Records written before 0.2.5 kept no display snapshot; there is no title/workspace to draw from.
     const snap = readSnapshot(rec.snapshot)
     if (!snap || snap.isBotHomeChat) continue
@@ -1263,7 +1357,8 @@ export function buildCards(
       completedAt: rec.completedAt ?? null,
       botHome: Boolean(snap.isBotHomeChat),
       archived: Boolean(rec.archivedAt),
-      archivedAt: rec.archivedAt ?? null
+      archivedAt: rec.archivedAt ?? null,
+      followed: rec.followed !== false
     })
     recordWorkspace(workspace, snap.repo, rec.bucket)
   }

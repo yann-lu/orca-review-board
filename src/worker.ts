@@ -25,7 +25,9 @@ import {
   parseHiddenWorkspaces,
   PRUNE_AFTER_MS,
   reconcileSessions,
+  removeCardFromBoard,
   reopenCardToReview,
+  setCardFollowed,
   reopenStoredCardToReview,
   STORAGE_SOFT_LIMIT_BYTES,
   storeSerializedByteLength,
@@ -334,10 +336,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       return snapshot
     }
 
-    const { store: nextStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
+    const { store: reconciledStore, newlyInReview } = reconcileSessions(prevStore, liveSessions, {
       now,
       seedExistingDoneOnFirstRun: fullSettings.seedExistingDoneOnFirstRun
     })
+    const nextStore: PersistedReviewStore = reconciledStore
     refreshedAt = now
     const savedStore = await saveStore(nextStore)
 
@@ -414,6 +417,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
       const store = await loadStore()
+      if (!store.records[id]) return { ok: false, message: '该对话不在看板中或已移出' }
       const session = liveSessions.find((s) => s.id === id)
       if (session) {
         if (session.rawState === 'blocked' || session.rawState === 'waiting') {
@@ -451,6 +455,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
       const store = await loadStore()
+      if (!store.records[id]) return { ok: false, message: '该对话不在看板中或已移出' }
       const session = liveSessions.find((s) => s.id === id)
       if (session) {
         const nextStore = await saveStore(reopenCardToReview(store, session, Date.now()))
@@ -472,6 +477,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const store = await loadStore()
       const session = liveSessions.find((s) => s.id === id)
       if (!session && !store.records[id]) return { ok: false, message: '该对话已关闭或不存在' }
+      if (!store.records[id]) return { ok: false, message: '该对话不在看板中或已移出' }
       const nextStore = await saveStore(archiveCard(store, session ?? id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已彻底关闭', snapshot }
@@ -486,6 +492,41 @@ export default function activate(orca: OrcaWorkerApi): void {
       const nextStore = await saveStore(unarchiveCard(store, id, Date.now()))
       const snapshot = await publish(nextStore)
       return { ok: true, message: '已恢复到最近完成', snapshot }
+    })
+  )
+
+  orca.panels.handle('card.remove', ({ id }): Promise<ActionResult> =>
+    serial(async () => {
+      if (refreshedAt === 0) await refreshInternal(false)
+      const store = await loadStore()
+      if (!store.records[id]) return { ok: false, message: '该对话不在看板中或已移出' }
+      const nextStore = await saveStore(removeCardFromBoard(store, id, Date.now()))
+      const snapshot = await publish(nextStore)
+      return {
+        ok: true,
+        message: '已移出看板',
+        snapshot
+      }
+    })
+  )
+
+  orca.panels.handle('card.follow', ({ id, followed }): Promise<ActionResult> =>
+    serial(async () => {
+      if (refreshedAt === 0) await refreshInternal(false)
+      const store = await loadStore()
+      const session = liveSessions.find((s) => s.id === id)
+      const record = store.records[id]
+      if (!record && !session) return { ok: false, message: '该对话已关闭或不存在' }
+      if (record && record.bucket !== 'working') {
+        return { ok: false, message: '仅进行中的对话可设置「后续关注」' }
+      }
+      const nextStore = await saveStore(setCardFollowed(store, id, followed === true, session, Date.now()))
+      const snapshot = await publish(nextStore)
+      return {
+        ok: true,
+        message: followed === true ? '已设为「后续关注」，跑完后将进入「待我审查」' : '已取消「后续关注」，跑完后不会进入「待我审查」',
+        snapshot
+      }
     })
   )
 
@@ -567,8 +608,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     serial(async () => {
       if (refreshedAt === 0) await refreshInternal(false)
       const original = liveSessions.find((s) => s.id === id)
+      const existingStore = await loadStore()
+      if (!existingStore.records[id]) return { ok: false, message: '该对话不在看板中或已移出' }
       if (!original) {
-        const known = (await loadStore()).records[id]
+        const known = existingStore.records[id]
         return {
           ok: false,
           message: known
@@ -580,7 +623,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!sent.ok) return sent
       const now = Date.now()
       // Pass ORIGINAL session to markCardWorking so pre-reply updatedAt and replyHash are preserved.
-      const nextStore = markCardWorking(await loadStore(), original, now)
+      const nextStore = markCardWorking(existingStore, original, now)
       liveSessions = liveSessions.map((s) =>
         s.id === id
           ? {
